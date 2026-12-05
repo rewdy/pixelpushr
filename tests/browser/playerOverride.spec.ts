@@ -95,8 +95,17 @@ test("override cuts in and expires on server time, including an offline reload",
     page.locator('img[data-player-layer="current"][src^="blob:"]'),
   ).toBeVisible();
   await page.keyboard.press("d");
-  await expect(page.getByText(/offline · countdown ·/)).toBeVisible();
-  await expect(page.getByText(/offline · brand ·/)).toBeVisible({
+  await expect(
+    page
+      .getByRole("region", { name: "Player diagnostics" })
+      .getByText(/Fixture · Offline/),
+  ).toBeVisible();
+  await expect(
+    page.locator('[data-player-layer="current"][data-player-item="countdown"]'),
+  ).toBeVisible();
+  await expect(
+    page.locator('[data-player-layer="current"][data-player-item="brand"]'),
+  ).toBeVisible({
     timeout: 7000,
   });
   await expect(page.locator('img[data-player-layer="current"]')).toBeVisible();
@@ -178,10 +187,21 @@ test("cached recurring occurrence honors priority, expiry, and later online rene
   await page.reload();
   await expect(page.locator('img[data-player-layer="current"]')).toBeVisible();
   await page.keyboard.press("d");
-  await expect(page.getByText(/offline · recurring-low ·/)).toBeVisible({
+  await expect(
+    page
+      .getByRole("region", { name: "Player diagnostics" })
+      .getByText(/Fixture · Offline/),
+  ).toBeVisible();
+  await expect(
+    page.locator(
+      '[data-player-layer="current"][data-player-item="recurring-low"]',
+    ),
+  ).toBeVisible({
     timeout: 2500,
   });
-  await expect(page.getByText(/offline · brand ·/)).toBeVisible({
+  await expect(
+    page.locator('[data-player-layer="current"][data-player-item="brand"]'),
+  ).toBeVisible({
     timeout: 3000,
   });
   renewed = true;

@@ -96,3 +96,87 @@ test("cached manifest and media survive API and media outage on reload", async (
       .evaluate((image: HTMLImageElement) => image.naturalWidth),
   ).toBeGreaterThan(0);
 });
+
+test("a failed preload cannot pin the player to the previous schedule", async ({
+  page,
+}) => {
+  let current = manifest("v1", "first", 3500);
+  let secondReady = false;
+  await page.route("**/api/player/scheduled-update/manifest", (route) =>
+    route.fulfill({
+      json: { ...current, serverTime: new Date().toISOString() },
+    }),
+  );
+  await page.route("**/api/player/scheduled-update/heartbeat", (route) =>
+    route.fulfill({ json: { received: true } }),
+  );
+  await page.route("**/first.png", (route) =>
+    route.fulfill({ body: png, contentType: "image/png" }),
+  );
+  await page.route("**/second.png", (route) =>
+    secondReady
+      ? route.fulfill({ body: png, contentType: "image/png" })
+      : route.abort(),
+  );
+
+  await page.goto("/player/scheduled-update");
+  await expect(
+    page.locator('[data-player-layer="current"][data-player-item="first"]'),
+  ).toBeVisible();
+  await page.keyboard.press("d");
+  const diagnostics = page.getByRole("region", { name: "Player diagnostics" });
+  await expect(diagnostics.getByText("Now playing")).toBeVisible();
+  current = manifest("v2", "second");
+  await expect(
+    diagnostics.getByText("Queued for next rollover (1)"),
+  ).toBeVisible();
+  await expect(diagnostics.getByText("Recent media error")).toBeVisible();
+  secondReady = true;
+  await expect(
+    page.locator('[data-player-layer="current"][data-player-item="second"]'),
+  ).toHaveJSProperty("complete", true);
+  await expect(
+    diagnostics.getByText("Queued for next rollover (1)"),
+  ).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(diagnostics).toHaveCount(0);
+});
+
+test("waking a long-open player checks for updates immediately", async ({
+  page,
+}) => {
+  const startingTime = new Date("2026-12-05T12:00:00Z");
+  await page.clock.install({ time: startingTime });
+  await page.clock.pauseAt(new Date(startingTime.getTime() + 1000));
+  let version = "initial";
+  await page.route("**/api/player/wake/manifest", (route) =>
+    route.fulfill({
+      json: {
+        ...manifest(version, "first", 10000),
+        serverTime: startingTime.toISOString(),
+      },
+    }),
+  );
+  await page.route("**/api/player/wake/heartbeat", (route) =>
+    route.fulfill({ json: { received: true } }),
+  );
+  await page.route("**/first.png", (route) =>
+    route.fulfill({ body: png, contentType: "image/png" }),
+  );
+  await page.goto("/player/wake");
+  await expect(page.locator('img[data-player-layer="current"]')).toBeVisible();
+  await page.keyboard.press("d");
+  const diagnostics = page.getByRole("region", { name: "Player diagnostics" });
+  await expect(diagnostics.getByText(/Manifest initial/)).toBeVisible();
+
+  version = "resumed";
+  await page.clock.setSystemTime(new Date("2026-12-08T12:00:00Z"));
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect(diagnostics.getByText(/Manifest resumed/)).toBeVisible();
+
+  version = "manual";
+  await diagnostics
+    .getByRole("button", { name: "Check for updates" })
+    .press("Enter");
+  await expect(diagnostics.getByText(/Manifest manual/)).toBeVisible();
+});

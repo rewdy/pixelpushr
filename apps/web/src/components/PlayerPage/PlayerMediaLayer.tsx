@@ -13,6 +13,7 @@ type Props = {
   fadeMs: number;
   onReady: () => void;
   onFailed: () => void;
+  onAudioBlocked?: (blocked: boolean) => void;
   onVideoEnded: () => void;
   onVideoTimeUpdate: (video: HTMLVideoElement) => void;
   onVideoPlaying: (video: HTMLVideoElement) => void;
@@ -29,6 +30,7 @@ export const PlayerMediaLayer = ({
   fadeMs,
   onReady,
   onFailed,
+  onAudioBlocked,
   onVideoEnded,
   onVideoTimeUpdate,
   onVideoPlaying,
@@ -74,11 +76,49 @@ export const PlayerMediaLayer = ({
       (!active && !fadingIn)
     )
       return;
-    void videoRef.current?.play().catch((error: unknown) => {
-      if (error instanceof DOMException && error.name === "AbortError") return;
+    const video = videoRef.current;
+    if (!video) return;
+    let cancelled = false;
+    const wantsAudio = active && item.audioEnabled !== false;
+    video.muted = !wantsAudio;
+    void (async () => {
+      try {
+        await video.play();
+        if (!cancelled) onAudioBlocked?.(false);
+      } catch (error) {
+        if (cancelled) return;
+        if (
+          wantsAudio &&
+          error instanceof DOMException &&
+          error.name === "NotAllowedError"
+        ) {
+          video.muted = true;
+          onAudioBlocked?.(true);
+          await video.play();
+        } else {
+          throw error;
+        }
+      }
+    })().catch((error: unknown) => {
+      if (
+        cancelled ||
+        (error instanceof DOMException && error.name === "AbortError")
+      )
+        return;
       onFailedRef.current();
     });
-  }, [item.kind, sourceUrl, active, fadingIn, preparing]);
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    item.kind,
+    item.audioEnabled,
+    sourceUrl,
+    active,
+    fadingIn,
+    preparing,
+    onAudioBlocked,
+  ]);
 
   const handleError = () => {
     if (fallbackTried.current || sourceUrl?.startsWith("blob:")) {
@@ -149,11 +189,11 @@ export const PlayerMediaLayer = ({
       onError={handleError}
     />
   ) : (
+    // biome-ignore lint/a11y/useMediaCaption: The player displays uploaded media with any captions embedded by the author.
     <video
       ref={videoRef}
       src={sourceUrl ?? undefined}
       preload="auto"
-      muted
       playsInline
       className={classes.media}
       style={style}

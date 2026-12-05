@@ -2,6 +2,10 @@ import { readFileSync } from "node:fs";
 import { expect, test } from "@playwright/test";
 import { videoBase64 } from "../fixtures/videoBase64";
 
+test.use({
+  launchOptions: { args: ["--autoplay-policy=no-user-gesture-required"] },
+});
+
 const imageUrl =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/5QAAAABJRU5ErkJggg==";
 const videoUrl = `data:video/mp4;base64,${videoBase64}`;
@@ -163,4 +167,56 @@ test("play-once video cuts at ended when duration is unavailable", async ({
       () => !!(window as Window & { sawFade?: boolean }).sawFade,
     ),
   ).toBe(false);
+});
+
+const audibleVideoUrl = `data:video/webm;base64,${readFileSync(new URL("../fixtures/video-with-audio.webm", import.meta.url)).toString("base64")}`;
+
+for (const audioEnabled of [undefined, false]) {
+  test(`video instance applies audio setting ${audioEnabled ?? "default"}`, async ({
+    page,
+  }) => {
+    const current = manifest("repeat", 10000);
+    for (const items of [current.activeQueue, current.normalQueue]) {
+      Object.assign(items[0], { audioEnabled, url: audibleVideoUrl });
+    }
+    await page.route("**/api/player/audio/manifest", (route) =>
+      route.fulfill({ json: current }),
+    );
+    await page.route("**/api/player/audio/heartbeat", (route) =>
+      route.fulfill({ json: { received: true } }),
+    );
+    await page.goto("/player/audio");
+    const video = page.locator('video[data-player-layer="current"]');
+    await expect(video).toHaveJSProperty("paused", false);
+    await expect(video).toHaveJSProperty("muted", audioEnabled === false);
+  });
+}
+
+test("browser autoplay denial falls back to muted playback", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const play = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function () {
+      return this.muted
+        ? play.call(this)
+        : Promise.reject(
+            new DOMException("Audio autoplay denied", "NotAllowedError"),
+          );
+    };
+  });
+  await page.route("**/api/player/audio-blocked/manifest", (route) =>
+    route.fulfill({ json: manifest("repeat", 10000) }),
+  );
+  await page.route("**/api/player/audio-blocked/heartbeat", (route) =>
+    route.fulfill({ json: { received: true } }),
+  );
+  await page.goto("/player/audio-blocked");
+  const video = page.locator('video[data-player-layer="current"]');
+  await expect(video).toHaveJSProperty("paused", false);
+  await expect(video).toHaveJSProperty("muted", true);
+  await page.keyboard.press("d");
+  await expect(
+    page.getByText(/Browser blocked autoplay with sound/),
+  ).toBeVisible();
 });

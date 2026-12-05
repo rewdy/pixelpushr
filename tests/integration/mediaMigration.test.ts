@@ -9,6 +9,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { sql } from "drizzle-orm";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
 import postgres from "postgres";
 import { createDatabase } from "../../apps/api/src/db/client";
@@ -75,9 +76,9 @@ test("new media tables migrate an existing database without changing playlist ro
     .values({
       organizationId: organization.id,
       name: "Existing asset",
-      kind: "image",
+      kind: "video",
       status: "ready",
-      mimeType: "image/png",
+      mimeType: "video/mp4",
       objectKey: `${organization.id}/${crypto.randomUUID()}`,
       sizeBytes: 12,
     })
@@ -90,20 +91,16 @@ test("new media tables migrate an existing database without changing playlist ro
     })
     .returning();
   if (!asset || !playlist) throw new Error("Missing existing rows");
-  const [item] = await connection.db
-    .insert(playlistItems)
-    .values({
-      playlistId: playlist.id,
-      mediaAssetId: asset.id,
-      position: 0,
-      imageDurationMs: 8000,
-    })
-    .returning();
+  const itemId = crypto.randomUUID();
+  await connection.db.execute(sql`
+    insert into playlist_items (id, playlist_id, media_asset_id, position, video_mode)
+    values (${itemId}, ${playlist.id}, ${asset.id}, 0, 'once')
+  `);
   await migrate(connection.db, { migrationsFolder: migrationsPath });
   expect(
     (await connection.db.select().from(mediaAssets)).map((row) => row.id),
   ).toEqual([asset.id]);
-  expect(
-    (await connection.db.select().from(playlistItems)).map((row) => row.id),
-  ).toEqual([item?.id]);
+  expect(await connection.db.select().from(playlistItems)).toMatchObject([
+    { id: itemId, videoMode: "once", audioEnabled: true },
+  ]);
 });

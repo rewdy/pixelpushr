@@ -70,3 +70,12 @@ test("bulk duration changes only selected images and repeat videos", () => {
   ).toEqual([first.clientId]);
   expect(() => applyBulkDuration(items, selected, assets, 0)).toThrow();
 });
+
+test("copies of the same video can publish different audio settings", () => {
+  const video = asset("video", "video");
+  const first = draftFromAsset(video);
+  const second = { ...draftFromAsset(video), audioEnabled: false };
+  expect(
+    publishedItems([first, second]).map((item) => item.audioEnabled),
+  ).toEqual([true, false]);
+});

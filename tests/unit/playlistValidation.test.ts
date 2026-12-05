@@ -35,3 +35,20 @@ test("image and video playback settings are exclusive and duration-bound", () =>
     }),
   ).toThrow();
 });
+
+test("audio is configurable only on video instances", () => {
+  expect(() =>
+    validatePlaylistItem("image", {
+      mediaAssetId,
+      imageDurationMs: 5000,
+      audioEnabled: false,
+    }),
+  ).toThrow();
+  expect(() =>
+    validatePlaylistItem("video", {
+      mediaAssetId,
+      videoMode: "once",
+      audioEnabled: false,
+    }),
+  ).not.toThrow();
+});

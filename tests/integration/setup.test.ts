@@ -1873,7 +1873,17 @@ describe("first-run organization setup", () => {
           { headers },
         );
         expect(preview.status).toBe(200);
-        const manifest = (await preview.json()) as { normalQueue: unknown[] };
+        const manifest = (await preview.json()) as {
+          normalQueue: unknown[];
+          appendWindows: Array<{ startAt: string; endAt: string }>;
+          serverTime: string;
+        };
+        expect(
+          manifest.appendWindows.some(
+            ({ startAt, endAt }) =>
+              startAt <= manifest.serverTime && manifest.serverTime < endAt,
+          ),
+        ).toBe(expected);
         expect(
           manifest.normalQueue.length > 0,
           `${rule.recurrence} ${yes} at ${at}`,

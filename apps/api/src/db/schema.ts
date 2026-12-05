@@ -239,6 +239,7 @@ export const playlistItems = pgTable(
     imageDurationMs: integer("image_duration_ms"),
     videoMode: videoMode("video_mode"),
     repeatDurationMs: integer("repeat_duration_ms"),
+    audioEnabled: boolean("audio_enabled").notNull().default(true),
   },
   (table) => [
     uniqueIndex("playlist_items_position_unique").on(

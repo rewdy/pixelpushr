@@ -7,6 +7,8 @@ export type ManifestItem = {
   imageDurationMs: number | null;
   videoMode: "once" | "repeat" | null;
   repeatDurationMs: number | null;
+  audioEnabled?: boolean;
+  thumbnailUrl?: string;
 };
 
 export type OverrideWindow = {
@@ -28,4 +30,10 @@ export type PlayerManifest = {
   override: OverrideWindow | null;
   overrideWindows: OverrideWindow[];
   transitions: ManifestTransition[];
+  appendWindows?: {
+    assignmentId: string;
+    startAt: string;
+    endAt: string;
+  }[];
+  timezone?: string;
 };
