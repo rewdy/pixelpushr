@@ -32,7 +32,7 @@ export const emptyRecurrence = (): RecurrenceDraft => ({
   lastOccurrenceDate: "",
 });
 
-const weekdayOptions = [
+export const weekdayOptions = [
   { value: "7", label: "Sunday" },
   { value: "1", label: "Monday" },
   { value: "2", label: "Tuesday" },
@@ -41,6 +41,12 @@ const weekdayOptions = [
   { value: "5", label: "Friday" },
   { value: "6", label: "Saturday" },
 ];
+
+/** Provides a weekly default from a floating local calendar date. */
+export const defaultStartWeekdays = (startLocal: string): string[] => {
+  const weekday = new Date(`${startLocal.slice(0, 10)}T00:00Z`).getUTCDay();
+  return Number.isNaN(weekday) ? [] : [String(weekday || 7)];
+};
 
 export const recurrencePayload = (
   draft: RecurrenceDraft,
@@ -123,6 +129,10 @@ export const RecurrenceFields = ({
           onChange={(next) =>
             update({
               recurrence: (next ?? "none") as RecurrenceDraft["recurrence"],
+              weekdays:
+                next === "weekly" && value.weekdays.length === 0
+                  ? defaultStartWeekdays(firstDate ?? "")
+                  : value.weekdays,
             })
           }
         />
@@ -146,7 +156,8 @@ export const RecurrenceFields = ({
         <>
           {value.recurrence === "weekly" && (
             <MultiSelect
-              label="Weekdays"
+              label="Start a new window on"
+              description="Each selected day starts a full window, on or after the first start date."
               data={weekdayOptions}
               value={value.weekdays}
               onChange={(weekdays) => update({ weekdays })}
@@ -214,7 +225,7 @@ export const RecurrenceFields = ({
             </>
           )}
           <Checkbox
-            label="Set last occurrence date"
+            label="Stop repeating after a date"
             checked={!!value.lastOccurrenceDate}
             onChange={(event) =>
               update({
@@ -227,7 +238,7 @@ export const RecurrenceFields = ({
           />
           {value.lastOccurrenceDate && (
             <DatePickerInput
-              label="Last occurrence date"
+              label="Last date a window can start"
               placeholder="Choose a date"
               value={value.lastOccurrenceDate || null}
               onChange={(event) => update({ lastOccurrenceDate: event ?? "" })}

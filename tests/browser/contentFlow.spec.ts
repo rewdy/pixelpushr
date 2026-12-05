@@ -481,7 +481,9 @@ test("upload media and publish an ordered playlist through the real API", async 
   await page.getByRole("button", { name: "Add playlist" }).click();
   const drawer = page.getByRole("dialog", { name: "Add playlist" });
   await expect(drawer.getByRole("radio", { name: "Always-on" })).toBeChecked();
-  await expect(drawer.getByRole("button", { name: "Start" })).toHaveCount(0);
+  await expect(
+    drawer.getByRole("button", { name: "First window starts" }),
+  ).toHaveCount(0);
   await drawer.getByRole("textbox", { name: "Playlist" }).click();
   await page.getByRole("option", { name: "Brand loop" }).click();
   await drawer.getByRole("button", { name: "Add playlist" }).click();
@@ -527,13 +529,28 @@ test("upload media and publish an ordered playlist through the real API", async 
   ).toHaveCount(0);
   await scheduledDrawer.getByRole("textbox", { name: "Playlist" }).click();
   await page.getByRole("option", { name: "Weekly campaign" }).click();
-  await chooseDateTime(page, scheduledDrawer, "Start", "2026-09-07T00:00");
-  await chooseDateTime(page, scheduledDrawer, "End", "2026-09-06T00:00");
+  await chooseDateTime(
+    page,
+    scheduledDrawer,
+    "First window starts",
+    "2026-09-07T00:00",
+  );
+  await chooseDateTime(
+    page,
+    scheduledDrawer,
+    "First window ends",
+    "2026-09-06T00:00",
+  );
   await scheduledDrawer.getByRole("button", { name: "Add playlist" }).click();
   await expect(
     scheduledDrawer.getByText("Schedule end must be after start."),
   ).toBeVisible();
-  await chooseDateTime(page, scheduledDrawer, "End", "2026-09-14T00:00");
+  await chooseDateTime(
+    page,
+    scheduledDrawer,
+    "First window ends",
+    "2026-09-14T00:00",
+  );
   await scheduledDrawer
     .getByRole("textbox", { name: "Repeat", exact: true })
     .click();
@@ -541,10 +558,19 @@ test("upload media and publish an ordered playlist through the real API", async 
   await scheduledDrawer
     .getByRole("textbox", { name: "Repeat every (weeks)" })
     .fill("3");
+  const draftPreview = scheduledDrawer.getByRole("region", {
+    name: "Draft schedule preview",
+  });
+  await expect(
+    draftPreview.getByText(/Starts every 3 weeks on Monday.*7 days/),
+  ).toBeVisible();
+  await expect(
+    scheduledDrawer.getByRole("textbox", { name: "Start a new window on" }),
+  ).toBeVisible();
   await scheduledDrawer.locator(".mantine-MultiSelect-input").click();
   await expect(page.getByRole("option").first()).toHaveText("Sunday");
   await page.getByRole("option", { name: "Sunday" }).click();
-  await page.getByRole("option", { name: "Monday" }).click();
+  await expect(draftPreview.getByText(/Some starts overlap/)).toBeVisible();
   const sundayRequest = page.waitForRequest(
     (request) =>
       request.method() === "POST" && request.url().includes("/schedules"),
@@ -552,7 +578,7 @@ test("upload media and publish an ordered playlist through the real API", async 
   await scheduledDrawer.getByRole("button", { name: "Add playlist" }).click();
   expect((await sundayRequest).postDataJSON()).toMatchObject({
     recurrence: "weekly",
-    weekdays: [7, 1],
+    weekdays: [1, 7],
   });
   await expect(scheduledDrawer).toBeHidden();
   await expect(page.getByText("Append", { exact: true })).toBeVisible();
@@ -575,7 +601,7 @@ test("upload media and publish an ordered playlist through the real API", async 
   await page.getByRole("option", { name: "Weekly campaign" }).click();
   await overrideDrawer.getByRole("checkbox", { name: "Activate now" }).check();
   await expect(
-    overrideDrawer.getByRole("button", { name: "Start" }),
+    overrideDrawer.getByRole("button", { name: "First window starts" }),
   ).toHaveCount(0);
   await chooseDateTime(page, overrideDrawer, "Expiration", "2027-01-01T00:00");
   await overrideDrawer.getByRole("button", { name: "Add playlist" }).click();
@@ -794,8 +820,8 @@ test("recurring Override creation and settings edits use the shared schedule con
   await drawer.getByRole("radio", { name: "Override" }).check();
   await drawer.getByRole("textbox", { name: "Playlist" }).click();
   await page.getByRole("option", { name: "Weekly campaign" }).click();
-  await chooseDateTime(page, drawer, "Start", "2026-01-31T09:00");
-  await chooseDateTime(page, drawer, "Expiration", "2026-01-31T10:00");
+  await chooseDateTime(page, drawer, "First window starts", "2026-01-31T09:00");
+  await chooseDateTime(page, drawer, "First window ends", "2026-01-31T10:00");
   await drawer.getByRole("textbox", { name: "Repeat", exact: true }).click();
   await page.getByRole("option", { name: "Monthly" }).click();
   const repeatBox = await drawer
@@ -817,11 +843,11 @@ test("recurring Override creation and settings edits use the shared schedule con
   ).toBeDisabled();
   await drawer.getByRole("textbox", { name: "Day of month" }).fill("31");
   await drawer
-    .getByRole("checkbox", { name: "Set last occurrence date" })
+    .getByRole("checkbox", { name: "Stop repeating after a date" })
     .check();
   await chooseCalendarDate(
     page,
-    drawer.getByRole("button", { name: "Last occurrence date" }),
+    drawer.getByRole("button", { name: "Last date a window can start" }),
     "2026-12-31",
   );
   await drawer.getByRole("button", { name: "Add playlist" }).click();
@@ -855,9 +881,9 @@ test("recurring Override creation and settings edits use the shared schedule con
   const edit = page.getByRole("dialog", {
     name: "Edit Weekly campaign settings",
   });
-  await expect(edit.getByRole("button", { name: /Start/ })).toContainText(
-    "Jan 31, 2026 9:00 AM",
-  );
+  await expect(
+    edit.getByRole("button", { name: "First window starts" }),
+  ).toContainText("Jan 31, 2026 9:00 AM");
   await expect(
     edit.getByRole("button", { name: "Save settings" }),
   ).toBeDisabled();
@@ -948,8 +974,8 @@ test("recurring Override creation and settings edits use the shared schedule con
   await drawer.getByRole("radio", { name: "Scheduled" }).check();
   await drawer.getByRole("textbox", { name: "Playlist" }).click();
   await page.getByRole("option", { name: "Brand loop" }).click();
-  await chooseDateTime(page, drawer, "Start", "2026-01-30T09:00");
-  await chooseDateTime(page, drawer, "End", "2026-01-30T10:00");
+  await chooseDateTime(page, drawer, "First window starts", "2026-01-30T09:00");
+  await chooseDateTime(page, drawer, "First window ends", "2026-01-30T10:00");
   await drawer.getByRole("textbox", { name: "Repeat", exact: true }).click();
   await page.getByRole("option", { name: "Monthly" }).click();
   await drawer.getByRole("radio", { name: "Ordinal weekday" }).check();
@@ -986,10 +1012,10 @@ test("recurring Override creation and settings edits use the shared schedule con
   await page
     .getByRole("button", { name: "Edit Weekly campaign override settings" })
     .click();
-  await chooseDateTime(page, edit, "End", "2026-01-30T10:00");
+  await chooseDateTime(page, edit, "First window ends", "2026-01-30T10:00");
   await edit.getByRole("button", { name: "Save settings" }).click();
   await expect(edit.getByText("End must be after start.")).toBeVisible();
-  await chooseDateTime(page, edit, "End", "2026-01-31T10:00");
+  await chooseDateTime(page, edit, "First window ends", "2026-01-31T10:00");
   await edit.getByRole("textbox", { name: "Priority" }).fill("6");
   const priorityRequest = page.waitForRequest(
     (request) =>

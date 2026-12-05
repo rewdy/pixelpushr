@@ -1891,4 +1891,81 @@ describe("first-run organization setup", () => {
       }
     }
   });
+  test("draft preview resolves overlapping windows without writing assignments", async () => {
+    const login = await request("/auth/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        email: "owner@example.com",
+        password: "super-long-password",
+      }),
+    });
+    const headers = {
+      "content-type": "application/json",
+      cookie: loginCookie(login),
+    };
+    const post = (path: string, body: object) =>
+      request(path, { method: "POST", headers, body: JSON.stringify(body) });
+    const created = await post("/admin/displays", {
+      name: "Draft Preview Display",
+    });
+    const { display } = (await created.json()) as { display: { id: string } };
+    const path = `/admin/displays/${display.id}`;
+    const schedule = {
+      playlistId: readyPlaylistId,
+      startLocal: "2099-01-05T00:00",
+      endLocal: "2099-01-12T00:00",
+      recurrence: "weekly",
+      repeatInterval: 3,
+      weekdays: [1],
+    };
+    const saved = await post(`${path}/schedules`, schedule);
+    expect(saved.status).toBe(201);
+    const { assignment } = (await saved.json()) as {
+      assignment: { id: string };
+    };
+    const { playlistId: _playlistId, ...rule } = schedule;
+    const draft = { ...rule, mode: "scheduled" };
+    const overlap = await post(`${path}/schedule-preview`, {
+      ...draft,
+      weekdays: [1, 2],
+    });
+    expect(overlap.status).toBe(200);
+    expect(await overlap.json()).toMatchObject({
+      overlapsItself: true,
+      overlaps: [{ assignmentId: assignment.id }],
+      windows: [
+        { start: expect.any(String), end: expect.any(String) },
+        expect.any(Object),
+        expect.any(Object),
+      ],
+    });
+    const edit = await post(`${path}/schedule-preview`, {
+      ...draft,
+      assignmentId: assignment.id,
+    });
+    expect(await edit.json()).toMatchObject({
+      overlapsItself: false,
+      overlaps: [],
+    });
+    const adjacent = await post(`${path}/schedule-preview`, {
+      ...draft,
+      startLocal: "2099-01-12T00:00",
+      endLocal: "2099-01-19T00:00",
+    });
+    expect(await adjacent.json()).toMatchObject({
+      overlapsItself: false,
+      overlaps: [],
+    });
+    const unauthenticated = await request(`${path}/schedule-preview`, {
+      method: "POST",
+    });
+    expect(unauthenticated.status).toBe(401);
+    const assignmentsAfterPreview = await request(`${path}/assignments`, {
+      headers,
+    });
+    expect(await assignmentsAfterPreview.json()).toMatchObject({
+      assignments: [{ id: assignment.id }],
+    });
+  });
 });
