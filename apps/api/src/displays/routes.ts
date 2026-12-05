@@ -73,6 +73,13 @@ const overrideSchema = z
       (value.activateNow || !!value.startLocal),
     "Repeating overrides require a start time and cannot Activate now",
   );
+const schedulePreviewSchema = z.strictObject({
+  assignmentId: z.uuid().optional(),
+  mode: z.enum(["scheduled", "override"]),
+  startLocal: localDateTimeSchema,
+  endLocal: localDateTimeSchema,
+  ...recurrenceFields,
+});
 const editAssignmentSchema = z.strictObject({
   expectedVersion: z.string().min(1),
   startLocal: localDateTimeSchema.optional(),
@@ -534,6 +541,114 @@ export const registerDisplayRoutes = (
       });
     },
   );
+
+  app.post("/admin/displays/:id/schedule-preview", async (context) => {
+    const { membership } = getAdmin(context);
+    const body = await parseJsonBody(context, schedulePreviewSchema);
+    const display = await db.query.displays.findFirst({
+      where: and(
+        eq(displays.id, context.req.param("id")),
+        eq(displays.organizationId, membership.organizationId),
+      ),
+    });
+    const organization = await db.query.organizations.findFirst({
+      where: eq(organizations.id, membership.organizationId),
+    });
+    if (!display || !organization)
+      throw new ApiError(404, "not_found", "Display not found");
+
+    const saved = await db
+      .select({
+        assignment: assignments,
+        schedule: scheduleRules,
+        name: playlists.name,
+      })
+      .from(assignments)
+      .innerJoin(
+        scheduleRules,
+        eq(scheduleRules.id, assignments.scheduleRuleId),
+      )
+      .innerJoin(playlists, eq(playlists.id, assignments.playlistId))
+      .where(eq(assignments.displayId, display.id));
+    const edited = saved.find(
+      ({ assignment }) => assignment.id === body.assignmentId,
+    );
+    if (body.assignmentId && !edited)
+      throw new ApiError(404, "not_found", "Assignment schedule not found");
+
+    const timezone = edited?.schedule.timezone ?? organization.timezone;
+    let startAt: Date;
+    let endAt: Date;
+    try {
+      startAt = localTimeToInstant(body.startLocal, timezone);
+      endAt = localTimeToInstant(body.endLocal, timezone);
+    } catch {
+      throw new ApiError(400, "invalid_request", "Invalid local schedule time");
+    }
+    const rule = {
+      ...validateRecurrence(body, startAt, endAt, timezone),
+      startAt,
+      endAt,
+      timezone,
+      recurrenceUntil: edited?.schedule.recurrenceUntil ?? null,
+    };
+    const from = new Date(Math.max(Date.now(), startAt.getTime()));
+    const through = new Date(from.getTime() + 90 * 86_400_000);
+    const occurrences = occurrenceWindows(
+      rule,
+      organization.timezone,
+      from,
+      through,
+    ).sort((left, right) => left.start.getTime() - right.start.getTime());
+    const overlapsItself = occurrences.some((window, index) => {
+      const previous = occurrences[index - 1];
+      return previous && window.start < previous.end;
+    });
+    const windows = coalesceWindows(occurrences);
+    const overlaps =
+      (edited?.assignment.mode ?? body.mode) === "scheduled"
+        ? saved.flatMap(({ assignment, schedule, name }) => {
+            if (
+              !assignment.enabled ||
+              assignment.mode !== "scheduled" ||
+              assignment.id === body.assignmentId
+            )
+              return [];
+            const other = occurrenceWindows(
+              schedule,
+              organization.timezone,
+              from,
+              through,
+            );
+            for (const window of windows) {
+              const match = other.find(
+                ({ start, end }) => start < window.end && end > window.start,
+              );
+              if (match)
+                return [
+                  {
+                    assignmentId: assignment.id,
+                    playlistName: name,
+                    start: new Date(
+                      Math.max(window.start.getTime(), match.start.getTime()),
+                    ),
+                    end: new Date(
+                      Math.min(window.end.getTime(), match.end.getTime()),
+                    ),
+                  },
+                ];
+            }
+            return [];
+          })
+        : [];
+    return context.json({
+      timezone: organization.timezone,
+      windows: windows.slice(0, 3),
+      overlapsItself,
+      overlaps,
+      through,
+    });
+  });
 
   app.post("/admin/displays/:id/schedules", async (context) => {
     const { membership } = getAdmin(context);

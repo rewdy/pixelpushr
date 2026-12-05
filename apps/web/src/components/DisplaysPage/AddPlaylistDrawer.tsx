@@ -17,10 +17,12 @@ import type { Playlist } from "../../models/media.models";
 import type { Assignment } from "./assignment.models";
 import { LocalDateTimePicker } from "./LocalDateTimePicker";
 import {
+  defaultStartWeekdays,
   emptyRecurrence,
   RecurrenceFields,
   recurrencePayload,
 } from "./RecurrenceFields";
+import { RecurrencePreview } from "./RecurrencePreview";
 
 type Props = {
   opened: boolean;
@@ -192,14 +194,26 @@ export const AddPlaylistDrawer = ({
             )}
             {(!override || !activateNow) && (
               <LocalDateTimePicker
-                label="Start"
+                label="First window starts"
                 value={startLocal}
-                onChange={setStartLocal}
+                onChange={(value) => {
+                  setStartLocal(value);
+                  if (
+                    recurrence.recurrence === "weekly" &&
+                    !recurrence.weekdays.length
+                  )
+                    setRecurrence({
+                      ...recurrence,
+                      weekdays: defaultStartWeekdays(value),
+                    });
+                }}
                 required
               />
             )}
             <LocalDateTimePicker
-              label={override ? "Expiration" : "End"}
+              label={
+                override && activateNow ? "Expiration" : "First window ends"
+              }
               value={endLocal}
               onChange={setEndLocal}
               required
@@ -223,6 +237,15 @@ export const AddPlaylistDrawer = ({
                 if (value.recurrence !== "none") setActivateNow(false);
               }}
             />
+            {opened && (!override || !activateNow) && (
+              <RecurrencePreview
+                displayId={displayId}
+                mode={override ? "override" : "scheduled"}
+                startLocal={startLocal}
+                endLocal={endLocal}
+                recurrence={recurrence}
+              />
+            )}
           </>
         )}
         {validationError && <Alert color="red">{validationError}</Alert>}

@@ -2,7 +2,20 @@ import { Temporal } from "@js-temporal/polyfill";
 import { RRule } from "rrule";
 import type { scheduleRules } from "../db/schema";
 
-type ScheduleRule = typeof scheduleRules.$inferSelect;
+type ScheduleRule = Pick<
+  typeof scheduleRules.$inferSelect,
+  | "recurrence"
+  | "startAt"
+  | "endAt"
+  | "timezone"
+  | "repeatInterval"
+  | "weekdays"
+  | "monthDay"
+  | "monthOrdinal"
+  | "monthWeekday"
+  | "lastOccurrenceDate"
+  | "recurrenceUntil"
+>;
 
 export type OccurrenceWindow = { start: Date; end: Date };
 

@@ -17,6 +17,7 @@ import {
 } from "./assignmentEditPayload";
 import { LocalDateTimePicker } from "./LocalDateTimePicker";
 import { type RecurrenceDraft, RecurrenceFields } from "./RecurrenceFields";
+import { RecurrencePreview } from "./RecurrencePreview";
 
 type Props = {
   assignment: Assignment | null;
@@ -136,13 +137,13 @@ const EditAssignmentForm = ({
           {schedule.timezone}.
         </Text>
         <LocalDateTimePicker
-          label="Start"
+          label="First window starts"
           value={startLocal}
           onChange={setStartLocal}
           required
         />
         <LocalDateTimePicker
-          label="End"
+          label="First window ends"
           value={endLocal}
           onChange={setEndLocal}
           required
@@ -162,6 +163,14 @@ const EditAssignmentForm = ({
           value={recurrence}
           firstDate={startLocal}
           onChange={setRecurrence}
+        />
+        <RecurrencePreview
+          displayId={displayId}
+          assignmentId={assignment.id}
+          mode={assignment.mode === "override" ? "override" : "scheduled"}
+          startLocal={startLocal}
+          endLocal={endLocal}
+          recurrence={recurrence}
         />
         {validationError && <Alert color="red">{validationError}</Alert>}
         <Group justify="flex-end">
