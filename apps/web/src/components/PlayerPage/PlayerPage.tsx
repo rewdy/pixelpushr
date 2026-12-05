@@ -27,6 +27,7 @@ import {
   schedulePlaybackDeadline,
   transitionDelayMs,
 } from "../../helpers/transitionTimer";
+import { PlayerDiagnostics } from "./PlayerDiagnostics";
 import { PlayerMediaLayer } from "./PlayerMediaLayer";
 import classes from "./PlayerPage.module.css";
 
@@ -36,6 +37,7 @@ const pollMs = Math.max(
 );
 const heartbeatMs = 30000;
 const startupTimeoutMs = 10000;
+const failedMediaRetryMs = 30000;
 
 type Preparation = {
   key: string;
@@ -56,7 +58,7 @@ type Preload = {
 const queueItemKey = (state: QueueState): string | null => {
   const item = state.queue[state.index];
   return item
-    ? `${state.overrideId ?? "normal"}:${item.id}:${state.cycle}:${item.url}:${item.imageDurationMs}:${item.videoMode}:${item.repeatDurationMs}`
+    ? `${state.overrideId ?? "normal"}:${item.id}:${state.cycle}:${item.url}:${item.imageDurationMs}:${item.videoMode}:${item.repeatDurationMs}:${item.audioEnabled ?? true}`
     : null;
 };
 
@@ -66,16 +68,16 @@ const Player = ({ token }: { token: string }) => {
   const [unavailable, setUnavailable] = useState(false);
   const [preload, setPreload] = useState<Preload | null>(null);
   const [diagnostics, setDiagnostics] = useState(false);
+  const [lastFetchedAt, setLastFetchedAt] = useState<number | null>(null);
+  const [audioBlocked, setAudioBlocked] = useState(false);
+  const refreshManifest = useRef<() => void>(() => undefined);
+  const mediaRetryTimer = useRef<number | null>(null);
   const stateRef = useRef<QueueState | null>(null);
   const videoAdvanced = useRef(false);
   const videoFallbackTimer = useRef<number | null>(null);
   const cancelVideoFade = useRef<(() => void) | null>(null);
   const boundary = useRef<{ key: string; at: number } | null>(null);
-  const failedUrls = useRef(new Set<string>());
-  const startupSkipped = useRef<{
-    queue: ManifestItem[];
-    keys: Set<string>;
-  } | null>(null);
+  const failedUrls = useRef(new Map<string, number>());
   const clockOffsetMs = useRef(0);
   const startedRef = useRef(false);
   const [started, setStarted] = useState(false);
@@ -106,19 +108,21 @@ const Player = ({ token }: { token: string }) => {
   const nextPlayable = useCallback((current: QueueState) => {
     const isSkipped = ({ queue, index }: QueueState) => {
       const target = queue[index];
-      const skipped = startupSkipped.current;
-      return (
-        target &&
-        (failedUrls.current.has(target.url) ||
-          (skipped?.queue === queue &&
-            skipped.keys.has(startupAssetKey(target))))
-      );
+      return target && (failedUrls.current.get(target.url) ?? 0) > Date.now();
     };
-    let next = advanceQueue(current);
-    for (let count = 0; count < next.queue.length && isSkipped(next); count++) {
-      next = advanceQueue(next);
+    const first = advanceQueue(current);
+    let next = first;
+    let retry = first;
+    const attempts =
+      current.queue.length + (current.pending?.activeQueue.length ?? 0);
+    for (let count = 0; count < attempts; count++) {
+      if (!isSkipped(next)) return next;
+      const successor = advanceQueue(next);
+      if (successor.queue !== next.queue) retry = successor;
+      next = successor;
     }
-    return isSkipped(next) ? current : next;
+    // Honor a pending rollover even when every candidate failed to preload.
+    return retry;
   }, []);
   const nextState = started && state ? nextPlayable(state) : null;
   const nextItem =
@@ -132,6 +136,7 @@ const Player = ({ token }: { token: string }) => {
         nextItem.imageDurationMs,
         nextItem.videoMode,
         nextItem.repeatDurationMs,
+        nextItem.audioEnabled ?? true,
       ])
     : null;
   const timedDurationMs =
@@ -216,14 +221,10 @@ const Player = ({ token }: { token: string }) => {
 
   const startPlayback = () => {
     if (!startupKey || !playbackState || !ready || startedRef.current) return;
-    startupSkipped.current = {
-      queue: playbackState.queue,
-      keys: new Set(
-        playbackState.queue
-          .map(startupAssetKey)
-          .filter((key) => !ready.has(key)),
-      ),
-    };
+    for (const entry of playbackState.queue) {
+      if (!ready.has(startupAssetKey(entry)))
+        failedUrls.current.set(entry.url, Date.now() + failedMediaRetryMs);
+    }
     startedRef.current = true;
     updateState((current) => current && { ...current, index: firstReadyIndex });
     setStarted(true);
@@ -267,10 +268,14 @@ const Player = ({ token }: { token: string }) => {
   useEffect(() => {
     if (itemKey === null) return;
     videoAdvanced.current = false;
+    setAudioBlocked(false);
     return () => {
       if (videoFallbackTimer.current !== null)
         window.clearTimeout(videoFallbackTimer.current);
       videoFallbackTimer.current = null;
+      if (mediaRetryTimer.current !== null)
+        window.clearTimeout(mediaRetryTimer.current);
+      mediaRetryTimer.current = null;
       cancelVideoFade.current?.();
       cancelVideoFade.current = null;
       boundary.current = null;
@@ -290,12 +295,17 @@ const Player = ({ token }: { token: string }) => {
       setOffline(true);
     }
     let active = true;
+    let request: AbortController | null = null;
     const refresh = async () => {
+      if (request) return;
+      const controller = new AbortController();
+      request = controller;
+      const timeout = window.setTimeout(() => controller.abort(), 10000);
       try {
         const sentAt = Date.now();
         const response = await fetch(
           `/api/player/${encodeURIComponent(token)}/manifest`,
-          { cache: "no-store" },
+          { cache: "no-store", signal: controller.signal },
         );
         if (response.status === 404) {
           if (active) setUnavailable(true);
@@ -307,6 +317,10 @@ const Player = ({ token }: { token: string }) => {
         if (!active) return;
         clockOffsetMs.current =
           Date.parse(manifest.serverTime) - (sentAt + Date.now()) / 2;
+        setLastFetchedAt(Date.now());
+        for (const [url, retryAt] of failedUrls.current) {
+          if (retryAt <= Date.now()) failedUrls.current.delete(url);
+        }
         setUnavailable(false);
         setOffline(false);
         updateState((current) =>
@@ -324,14 +338,34 @@ const Player = ({ token }: { token: string }) => {
         );
       } catch {
         if (active) setOffline(true);
+      } finally {
+        window.clearTimeout(timeout);
+        request = null;
       }
     };
+    refreshManifest.current = () => void refresh();
+    const resume = () => {
+      if (document.visibilityState !== "visible") return;
+      updateState((current) =>
+        current?.manifest.overrideWindows
+          ? applyTimedOverride(current, Date.now() + clockOffsetMs.current)
+          : current,
+      );
+      void refresh();
+    };
+    document.addEventListener("visibilitychange", resume);
+    window.addEventListener("online", resume);
+    window.addEventListener("pageshow", resume);
     void refresh();
     const poller = window.setInterval(() => {
       void refresh();
     }, pollMs);
     return () => {
       active = false;
+      request?.abort();
+      document.removeEventListener("visibilitychange", resume);
+      window.removeEventListener("online", resume);
+      window.removeEventListener("pageshow", resume);
       window.clearInterval(poller);
     };
   }, [token, updateState]);
@@ -388,7 +422,10 @@ const Player = ({ token }: { token: string }) => {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (event.repeat || event.ctrlKey || event.metaKey || event.altKey)
+        return;
       if (event.key.toLowerCase() === "d") setDiagnostics((value) => !value);
+      if (event.key === "Escape") setDiagnostics(false);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -422,8 +459,12 @@ const Player = ({ token }: { token: string }) => {
 
   const onMediaError = useCallback(
     (url: string, key: string) => {
-      failedUrls.current.add(url);
-      advance(key);
+      failedUrls.current.set(url, Date.now() + failedMediaRetryMs);
+      if (mediaRetryTimer.current !== null) return;
+      mediaRetryTimer.current = window.setTimeout(() => {
+        mediaRetryTimer.current = null;
+        advance(key);
+      }, 1000);
     },
     [advance],
   );
@@ -491,7 +532,10 @@ const Player = ({ token }: { token: string }) => {
 
   const onIncomingFailed = () => {
     if (!visiblePreload) return;
-    failedUrls.current.add(visiblePreload.item.url);
+    failedUrls.current.set(
+      visiblePreload.item.url,
+      Date.now() + failedMediaRetryMs,
+    );
     setPreload((current) =>
       current === visiblePreload ? { ...current, failed: true } : current,
     );
@@ -530,6 +574,7 @@ const Player = ({ token }: { token: string }) => {
               if (started) onMediaError(item.url, itemKey ?? "");
               else rejectStartupItem();
             }}
+            onAudioBlocked={setAudioBlocked}
             onVideoEnded={finishVideoOnce}
             onVideoTimeUpdate={onVideoTimeUpdate}
             onVideoPlaying={onVideoPlaying}
@@ -553,11 +598,18 @@ const Player = ({ token }: { token: string }) => {
         </>
       )}
       {diagnostics && (
-        <div className={classes.diagnostic}>
-          {offline ? "offline" : "online"} ·{" "}
-          {started ? (item?.id ?? "empty") : "empty"} ·{" "}
-          {state?.version.slice(0, 8) ?? "none"}
-        </div>
+        <PlayerDiagnostics
+          state={state}
+          currentIndex={unavailable ? undefined : playbackState?.index}
+          offline={offline}
+          unavailable={unavailable}
+          lastFetchedAt={lastFetchedAt}
+          clockOffsetMs={clockOffsetMs.current}
+          audioBlocked={audioBlocked}
+          failedUrls={failedUrls.current}
+          onRefresh={() => refreshManifest.current()}
+          onClose={() => setDiagnostics(false)}
+        />
       )}
     </div>
   );

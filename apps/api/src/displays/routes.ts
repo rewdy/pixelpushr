@@ -31,7 +31,6 @@ import {
 } from "./recurrenceValidation";
 import {
   activeOverride,
-  isScheduleActive,
   localTimeToInstant,
   overrideTransitions,
 } from "./schedules";
@@ -174,14 +173,40 @@ export const resolveAlwaysManifest = async (
     imageDurationMs: item.imageDurationMs,
     videoMode: item.videoMode,
     repeatDurationMs: item.repeatDurationMs,
+    ...(asset.kind === "video" && {
+      audioEnabled: item.audioEnabled,
+      ...(asset.thumbnailKey && {
+        thumbnailUrl: storage.publicUrl(asset.thumbnailKey),
+      }),
+    }),
   });
+  const lookaheadEnd = new Date(at.getTime() + 14 * 86_400_000);
+  const appendSchedules = new Map(
+    rows.flatMap(({ assignment, schedule }) =>
+      assignment.mode === "scheduled" && schedule
+        ? [[assignment.id, schedule] as const]
+        : [],
+    ),
+  );
+  const appendWindows = [...appendSchedules].flatMap(
+    ([assignmentId, schedule]) =>
+      coalesceWindows(
+        occurrenceWindows(schedule, organization.timezone, at, lookaheadEnd),
+      ).map(({ start, end }) => ({
+        assignmentId,
+        startAt: start.toISOString(),
+        endAt: end.toISOString(),
+      })),
+  );
+  const activeAppendIds = new Set(
+    appendWindows
+      .filter(({ startAt }) => Date.parse(startAt) <= at.getTime())
+      .map(({ assignmentId }) => assignmentId),
+  );
   const normalQueue: ManifestItem[] = rows
     .filter(
-      ({ assignment, schedule }) =>
-        assignment.mode === "always" ||
-        (assignment.mode === "scheduled" &&
-          schedule &&
-          isScheduleActive(schedule, organization.timezone, at)),
+      ({ assignment }) =>
+        assignment.mode === "always" || activeAppendIds.has(assignment.id),
     )
     .sort(
       (left, right) =>
@@ -208,7 +233,6 @@ export const resolveAlwaysManifest = async (
         queue: [toItem(row)],
       });
   }
-  const lookaheadEnd = new Date(at.getTime() + 14 * 86_400_000);
   const overrideWindows: OverrideWindow[] = [...overrides].flatMap(
     ([assignmentId, { priority, schedule, queue }]) =>
       coalesceWindows(
@@ -241,6 +265,8 @@ export const resolveAlwaysManifest = async (
     override,
     overrideWindows,
     transitions,
+    appendWindows,
+    timezone: organization.timezone,
   };
 };
 

@@ -550,12 +550,46 @@ describe("media management", () => {
                 mediaAssetId: initial.asset.id,
                 videoMode: "repeat",
                 repeatDurationMs: 9000,
+                audioEnabled: false,
               },
+              { mediaAssetId: initial.asset.id, videoMode: "once" },
             ],
           }),
         })
       ).status,
     ).toBe(200);
+    const displayResponse = await request("/admin/displays", {
+      method: "POST",
+      headers,
+      body: json({ name: "Video settings display" }),
+    });
+    const display = (
+      (await displayResponse.json()) as {
+        display: { id: string; playerUrl: string };
+      }
+    ).display;
+    const token = display.playerUrl.split("/").at(-1);
+    expect(
+      (
+        await request(`/admin/displays/${display.id}/always`, {
+          method: "PUT",
+          headers,
+          body: json({ playlistIds: [playlistId] }),
+        })
+      ).status,
+    ).toBe(200);
+    const manifest = (await (
+      await request(`/player/${token}/manifest`)
+    ).json()) as {
+      normalQueue: Array<{ audioEnabled: boolean; thumbnailUrl?: string }>;
+    };
+    expect(manifest.normalQueue.map((item) => item.audioEnabled)).toEqual([
+      false,
+      true,
+    ]);
+    expect(manifest.normalQueue[0]?.thumbnailUrl).toBe(
+      storage.publicUrl(oldPoster),
+    );
     const replacement = await request(
       `/admin/media/${initial.asset.id}/replacements`,
       {
@@ -608,7 +642,9 @@ describe("media management", () => {
     expect(items.items[0]).toMatchObject({
       videoMode: "repeat",
       repeatDurationMs: 9000,
+      audioEnabled: false,
     });
+    expect(items.items[1]).toMatchObject({ audioEnabled: true });
   });
 
   test("deletion rejects a stale impact and removes only confirmed uses", async () => {

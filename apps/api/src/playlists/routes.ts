@@ -28,6 +28,7 @@ const playlistSchema = z.object({
 const itemSchema = z.object({
   mediaAssetId: z.uuid(),
   imageDurationMs: z.number().int().min(1000).max(86400000).optional(),
+  audioEnabled: z.boolean().optional(),
   videoMode: z.enum(["once", "repeat"]).optional(),
   repeatDurationMs: z.number().int().min(1000).max(86400000).optional(),
 });
@@ -39,7 +40,12 @@ export const validatePlaylistItem = (
   item: z.infer<typeof itemSchema>,
 ) => {
   if (kind === "image") {
-    if (!item.imageDurationMs || item.videoMode || item.repeatDurationMs)
+    if (
+      !item.imageDurationMs ||
+      item.videoMode ||
+      item.repeatDurationMs ||
+      item.audioEnabled !== undefined
+    )
       throw new ApiError(
         400,
         "invalid_request",
@@ -228,6 +234,7 @@ export const registerPlaylistRoutes = (
             position,
             imageDurationMs: item.imageDurationMs ?? null,
             videoMode: item.videoMode ?? null,
+            audioEnabled: item.audioEnabled ?? true,
             repeatDurationMs: item.repeatDurationMs ?? null,
           })),
         );

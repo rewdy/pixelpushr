@@ -24,13 +24,33 @@
 .diagnostic {
   position: fixed;
   z-index: 2;
-  right: 12px;
-  bottom: 12px;
-  padding: 4px 8px;
-  border-radius: 4px;
-  background: #202125bf;
-  color: #fff;
-  font:
-    11px "Space Mono",
-    monospace;
+  inset: 12px 12px auto auto;
+  width: min(680px, calc(100vw - 24px));
+  max-height: calc(100dvh - 24px);
+  overflow: auto;
+  background: var(--mantine-color-body);
+  color: var(--mantine-color-text);
+}
+.queue {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(90px, 1fr));
+  gap: 8px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.queue li {
+  padding: 6px;
+  border: 1px solid var(--mantine-color-default-border);
+  border-radius: var(--mantine-radius-sm);
+}
+.queue li[aria-current="true"] {
+  border-color: var(--mantine-color-brand-filled);
+}
+.queue img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: contain;
+  background: var(--mantine-color-dark-9);
 }

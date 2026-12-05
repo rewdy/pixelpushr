@@ -16,5 +16,6 @@ export type PlaylistItem = {
   imageDurationMs: number | null;
   videoMode: "once" | "repeat" | null;
   repeatDurationMs: number | null;
+  audioEnabled?: boolean;
   asset: MediaAsset;
 };

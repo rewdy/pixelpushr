@@ -1141,9 +1141,15 @@ test("visual picker and bulk draft edits preserve duplicate items and save bound
   await expect(
     page.getByRole("textbox", { name: "Repeat seconds" }),
   ).toHaveValue("12");
+  const audioSettings = page.getByRole("checkbox", { name: "Play audio" });
+  await expect(audioSettings.first()).toBeChecked();
+  await expect(audioSettings.nth(1)).toBeChecked();
+  await audioSettings.first().uncheck();
   await page.getByRole("button", { name: "Save playlist" }).click();
   await expect(page.getByText("Playlist saved.")).toBeVisible();
   await page.reload();
+  await expect(audioSettings.first()).not.toBeChecked();
+  await expect(audioSettings.nth(1)).toBeChecked();
   await expect(page.getByRole("checkbox", { name: /Select item/ })).toHaveCount(
     4,
   );

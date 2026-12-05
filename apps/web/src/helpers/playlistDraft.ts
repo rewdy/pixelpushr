@@ -6,6 +6,7 @@ export type DraftItem = {
   imageDurationMs?: number;
   videoMode?: "once" | "repeat";
   repeatDurationMs?: number;
+  audioEnabled?: boolean;
 };
 
 /** Gives a persisted item a distinct client identity, even for duplicate media. */
@@ -13,7 +14,9 @@ export const draftFromItem = (item: PlaylistItem): DraftItem => ({
   clientId: crypto.randomUUID(),
   mediaAssetId: item.mediaAssetId,
   ...(item.imageDurationMs ? { imageDurationMs: item.imageDurationMs } : {}),
-  ...(item.videoMode ? { videoMode: item.videoMode } : {}),
+  ...(item.videoMode
+    ? { videoMode: item.videoMode, audioEnabled: item.audioEnabled ?? true }
+    : {}),
   ...(item.repeatDurationMs ? { repeatDurationMs: item.repeatDurationMs } : {}),
 });
 
@@ -29,6 +32,7 @@ export const draftFromAsset = (asset: MediaAsset): DraftItem =>
         clientId: crypto.randomUUID(),
         mediaAssetId: asset.id,
         videoMode: "once",
+        audioEnabled: true,
       };
 
 /** Removes client-only identity from the atomic playlist save payload. */

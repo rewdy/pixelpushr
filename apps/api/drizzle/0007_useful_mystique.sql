@@ -1,0 +1,1 @@
+ALTER TABLE "playlist_items" ADD COLUMN "audio_enabled" boolean DEFAULT true NOT NULL;

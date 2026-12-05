@@ -470,6 +470,15 @@ export const PlaylistEditorPage = () => {
                               })
                             }
                           />
+                          <Checkbox
+                            label="Play audio"
+                            checked={item.audioEnabled ?? true}
+                            onChange={(event) =>
+                              update(item.clientId, {
+                                audioEnabled: event.currentTarget.checked,
+                              })
+                            }
+                          />
                           {item.videoMode === "repeat" && (
                             <NumberInput
                               label="Repeat seconds"
