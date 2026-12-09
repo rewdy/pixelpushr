@@ -218,8 +218,13 @@ test("server-timed override cuts through normal and offline override fades", asy
   page,
 }) => {
   const skewMs = 60_000;
-  const startAt = new Date(Date.now() + skewMs + 3000).toISOString();
-  const endAt = new Date(Date.now() + skewMs + 6000).toISOString();
+  const initialTime = new Date("2026-09-01T12:00:00Z");
+  await page.clock.install({ time: initialTime });
+  await page.clock.pauseAt(new Date(initialTime.getTime() + 1000));
+  const baseTime = initialTime.getTime() + 1000;
+  const startAt = new Date(baseTime + skewMs + 2850).toISOString();
+  // The expiry coincides with the override slide's rollover.
+  const endAt = new Date(baseTime + skewMs + 5860).toISOString();
   const normalQueue = [
     image("cut-normal-a", 3000),
     image("cut-normal-b", 3000),
@@ -236,24 +241,23 @@ test("server-timed override cuts through normal and offline override fades", asy
     queue: overrideQueue,
   };
   let online = true;
-  await page.route("**/api/player/cut-fade/manifest", (route) => {
-    const now = Date.now() + skewMs;
+  await page.route("**/api/player/cut-fade/manifest", async (route) => {
+    if (!online) return route.abort();
+    const now = (await page.evaluate(() => Date.now())) + skewMs;
     const active = now >= Date.parse(startAt) && now < Date.parse(endAt);
-    return online
-      ? route.fulfill({
-          json: {
-            ...manifest("cut", normalQueue),
-            serverTime: new Date(now).toISOString(),
-            activeQueue: active ? overrideQueue : normalQueue,
-            override: active ? window : null,
-            overrideWindows: [window],
-            transitions: [
-              { at: startAt, overrideId: "countdown" },
-              { at: endAt, overrideId: null },
-            ],
-          },
-        })
-      : route.abort();
+    return route.fulfill({
+      json: {
+        ...manifest("cut", normalQueue),
+        serverTime: new Date(now).toISOString(),
+        activeQueue: active ? overrideQueue : normalQueue,
+        override: active ? window : null,
+        overrideWindows: [window],
+        transitions: [
+          { at: startAt, overrideId: "countdown" },
+          { at: endAt, overrideId: null },
+        ],
+      },
+    });
   });
   await page.route("**/api/player/cut-fade/heartbeat", (route) =>
     online ? route.fulfill({ json: { received: true } }) : route.abort(),
@@ -279,7 +283,14 @@ test("server-timed override cuts through normal and offline override fades", asy
       ),
     )
     .toBe(true);
-  await partialFade(page, "cut-normal-a", "cut-normal-b");
+  await expect(page.locator('[data-player-item="cut-normal-a"]')).toBeVisible();
+  await page.clock.runFor(2600);
+  await expect(
+    page.locator(
+      '[data-player-layer="incoming"][data-player-item="cut-normal-b"]',
+    ),
+  ).toHaveCSS("transition-property", "opacity");
+  await page.clock.runFor(270);
   await expect(
     page.locator(
       '[data-player-layer="current"][data-player-item="cut-override-a"]',
@@ -289,15 +300,23 @@ test("server-timed override cuts through normal and offline override fades", asy
     0,
   );
   online = false;
+  await page.clock.runFor(350);
   await expect(
     page.locator(
       '[data-player-layer="current"][data-player-item="cut-override-a"][src^="blob:"]',
     ),
   ).toBeVisible({ timeout: 2000 });
-  await partialFade(page, "cut-override-a", "cut-override-b");
+  await page.clock.runFor(2250);
   await expect(
     page.locator(
-      '[data-player-layer="current"][data-player-item="cut-normal-a"]',
+      '[data-player-layer="incoming"][data-player-item="cut-override-b"]',
+    ),
+  ).toHaveCSS("transition-property", "opacity");
+  // Stop after the slide rolls over and before the expiry timer's 10 ms slack.
+  await page.clock.runFor(395);
+  await expect(
+    page.locator(
+      '[data-player-layer="current"][data-player-item="cut-normal-a"][src^="blob:"]',
     ),
   ).toBeVisible({ timeout: 2000 });
   expect(
