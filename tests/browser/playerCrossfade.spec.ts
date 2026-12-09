@@ -214,17 +214,36 @@ test("cached image layers crossfade while offline", async ({ page }) => {
   );
 });
 
-test("server-timed override cuts through normal and offline override fades", async ({
-  page,
-}) => {
-  const skewMs = 60_000;
-  const initialTime = new Date("2026-09-01T12:00:00Z");
-  await page.clock.install({ time: initialTime });
-  await page.clock.pauseAt(new Date(initialTime.getTime() + 1000));
-  const baseTime = initialTime.getTime() + 1000;
-  const startAt = new Date(baseTime + skewMs + 2850).toISOString();
-  // The expiry coincides with the override slide's rollover.
-  const endAt = new Date(baseTime + skewMs + 5860).toISOString();
+const expectDecodedImage = async (page: Page, layer: string, item: string) => {
+  const media = page.locator(
+    `img[data-player-layer="${layer}"][data-player-item="${item}"]`,
+  );
+  await expect
+    .poll(() =>
+      media.evaluateAll((images) =>
+        images.some(
+          (image) =>
+            image instanceof HTMLImageElement &&
+            image.complete &&
+            image.naturalWidth > 0,
+        ),
+      ),
+    )
+    .toBe(true);
+  return media;
+};
+
+const setupOverrideCrossfade = async (page: Page, startsActive: boolean) => {
+  const baseTime = Date.parse("2026-09-01T12:00:00Z");
+  await page.clock.install({ time: baseTime - 1000 });
+  await page.clock.pauseAt(baseTime);
+  const serverTime = baseTime + 60_000;
+  const startAt = new Date(
+    serverTime + (startsActive ? 0 : 2800),
+  ).toISOString();
+  const endAt = new Date(
+    serverTime + (startsActive ? 3000 : 5600),
+  ).toISOString();
   const normalQueue = [
     image("cut-normal-a", 3000),
     image("cut-normal-b", 3000),
@@ -240,35 +259,33 @@ test("server-timed override cuts through normal and offline override fades", asy
     endAt,
     queue: overrideQueue,
   };
-  let online = true;
-  await page.route("**/api/player/cut-fade/manifest", async (route) => {
-    if (!online) return route.abort();
-    const now = (await page.evaluate(() => Date.now())) + skewMs;
-    const active = now >= Date.parse(startAt) && now < Date.parse(endAt);
-    return route.fulfill({
-      json: {
-        ...manifest("cut", normalQueue),
-        serverTime: new Date(now).toISOString(),
-        activeQueue: active ? overrideQueue : normalQueue,
-        override: active ? window : null,
-        overrideWindows: [window],
-        transitions: [
-          { at: startAt, overrideId: "countdown" },
-          { at: endAt, overrideId: null },
-        ],
-      },
-    });
-  });
-  await page.route("**/api/player/cut-fade/heartbeat", (route) =>
-    online ? route.fulfill({ json: { received: true } }) : route.abort(),
+  await page.route("**/api/player/cut-fade/manifest", (route) => route.abort());
+  await page.route(
+    "**/api/player/cut-fade/manifest",
+    (route) =>
+      route.fulfill({
+        json: {
+          ...manifest("cut", normalQueue),
+          serverTime: new Date(serverTime).toISOString(),
+          activeQueue: startsActive ? overrideQueue : normalQueue,
+          override: startsActive ? window : null,
+          overrideWindows: [window],
+          transitions: [
+            { at: startAt, overrideId: "countdown" },
+            { at: endAt, overrideId: null },
+          ],
+        },
+      }),
+    { times: 1 },
   );
-  for (const item of [...normalQueue, ...overrideQueue]) {
-    await page.route(`**/${item.id}.png`, (route) =>
-      online
-        ? route.fulfill({ body: png, contentType: "image/png" })
-        : route.abort(),
-    );
-  }
+  await page.route("**/api/player/cut-fade/heartbeat", (route) =>
+    route.abort(),
+  );
+  const media = [...normalQueue, ...overrideQueue];
+  await routeImages(
+    page,
+    media.map((item) => item.id),
+  );
   await page.goto("/player/cut-fade");
   await expect
     .poll(() =>
@@ -279,51 +296,70 @@ test("server-timed override cuts through normal and offline override fades", asy
             Boolean,
           );
         },
-        [...normalQueue, ...overrideQueue].map((item) => item.url),
+        media.map((item) => item.url),
       ),
     )
     .toBe(true);
-  await expect(page.locator('[data-player-item="cut-normal-a"]')).toBeVisible();
-  await page.clock.runFor(2600);
+  const firstItem = startsActive ? "cut-override-a" : "cut-normal-a";
   await expect(
     page.locator(
-      '[data-player-layer="incoming"][data-player-item="cut-normal-b"]',
+      `[data-player-layer="current"][data-player-item="${firstItem}"]`,
     ),
-  ).toHaveCSS("transition-property", "opacity");
-  await page.clock.runFor(270);
+  ).toBeVisible();
+  for (const item of media) {
+    await page.route(item.url, (route) => route.abort());
+  }
+  await page.clock.runFor(350);
+  await expect(
+    page.locator(
+      `[data-player-layer="current"][data-player-item="${firstItem}"]`,
+    ),
+  ).toHaveAttribute("src", /^blob:/);
+};
+
+test("server-timed override cuts through normal and offline override fades", async ({
+  page,
+}) => {
+  await setupOverrideCrossfade(page, false);
+  const normalIncoming = await expectDecodedImage(
+    page,
+    "incoming",
+    "cut-normal-b",
+  );
+  await page.clock.runFor(2250);
+  await expect(normalIncoming).toHaveCSS("transition-property", "opacity");
+  await page.clock.runFor(220);
   await expect(
     page.locator(
       '[data-player-layer="current"][data-player-item="cut-override-a"]',
     ),
-  ).toBeVisible({ timeout: 2000 });
-  expect(await page.locator('[data-player-item="cut-normal-b"]').count()).toBe(
-    0,
+  ).toBeVisible();
+  await expect(normalIncoming).toHaveCount(0);
+
+  const overrideIncoming = await expectDecodedImage(
+    page,
+    "incoming",
+    "cut-override-b",
   );
-  online = false;
-  await page.clock.runFor(350);
-  await expect(
-    page.locator(
-      '[data-player-layer="current"][data-player-item="cut-override-a"][src^="blob:"]',
-    ),
-  ).toBeVisible({ timeout: 2000 });
-  await page.clock.runFor(2250);
-  await expect(
-    page.locator(
-      '[data-player-layer="incoming"][data-player-item="cut-override-b"]',
-    ),
-  ).toHaveCSS("transition-property", "opacity");
-  // Stop after the slide rolls over and before the expiry timer's 10 ms slack.
-  await page.clock.runFor(395);
-  await expect(
-    page.locator(
-      '[data-player-layer="current"][data-player-item="cut-normal-a"][src^="blob:"]',
-    ),
-  ).toBeVisible({ timeout: 2000 });
-  expect(
-    await page.locator('[data-player-item="cut-override-b"]').count(),
-  ).toBe(0);
-  expect(await page.locator("[data-player-layer]").count()).toBeLessThanOrEqual(
-    2,
+  await page.clock.runFor(2550);
+  await expect(overrideIncoming).toHaveCSS("transition-property", "opacity");
+  await page.clock.runFor(250);
+  const resumed = await expectDecodedImage(page, "current", "cut-normal-a");
+  await expect(resumed).toHaveAttribute("src", /^blob:/);
+  await expect(overrideIncoming).toHaveCount(0);
+});
+
+test("offline expiry wins when slide rollover runs before the boundary timer", async ({
+  page,
+}) => {
+  await setupOverrideCrossfade(page, true);
+  await expectDecodedImage(page, "incoming", "cut-override-b");
+  // The slide rolls at 3000 ms. The override timer is armed for 3010 ms.
+  await page.clock.runFor(2650);
+  const resumed = await expectDecodedImage(page, "current", "cut-normal-a");
+  await expect(resumed).toHaveAttribute("src", /^blob:/);
+  await expect(page.locator('[data-player-item="cut-override-b"]')).toHaveCount(
+    0,
   );
 });
 
