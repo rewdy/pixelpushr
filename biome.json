@@ -1,5 +1,5 @@
 {
-  "$schema": "https://biomejs.dev/schemas/2.5.14/schema.json",
+  "$schema": "https://biomejs.dev/schemas/2.6.10/schema.json",
   "vcs": {
     "enabled": true,
     "clientKind": "git",
@@ -13,6 +13,21 @@
     "indentStyle": "space",
     "indentWidth": 2
   },
+  "overrides": [
+    {
+      "includes": [
+        "openspec/**/*.md",
+        ".agents/skills/openspec-*/SKILL.md",
+        ".cursor/commands/opsx-*.md",
+        ".cursor/skills/openspec-*/SKILL.md",
+        ".opencode/commands/opsx-*.md",
+        ".opencode/skills/openspec-*/SKILL.md"
+      ],
+      "formatter": {
+        "enabled": false
+      }
+    }
+  ],
   "linter": {
     "enabled": true,
     "rules": {

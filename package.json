@@ -23,13 +23,13 @@
     "test:browser": "playwright test"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.5.14",
-    "@playwright/test": "^1.55.1",
-    "drizzle-orm": "^0.44.6",
+    "@biomejs/biome": "^2.6.10",
+    "@playwright/test": "^1.65.2",
+    "drizzle-orm": "^0.45.4",
     "hono": "^4.9.6",
-    "jose": "^6.1.0",
+    "jose": "^6.3.1",
     "postgres": "^3.4.7",
-    "typescript": "^5.9.2",
-    "zod": "^4.1.11"
+    "typescript": "^7.0.2",
+    "zod": "^4.6.7"
   }
 }

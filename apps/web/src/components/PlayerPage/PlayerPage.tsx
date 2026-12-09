@@ -372,9 +372,21 @@ const Player = ({ token }: { token: string }) => {
 
   useEffect(() => {
     if (!state) return;
+    const serverNow = Date.now() + clockOffsetMs.current;
+    // A slide rollover can restart this effect before an overdue timer fires.
+    if (
+      state.manifest.overrideWindows &&
+      applyTimedOverride(state, serverNow) !== state
+    ) {
+      updateState((current) =>
+        current
+          ? applyTimedOverride(current, Date.now() + clockOffsetMs.current)
+          : current,
+      );
+      return;
+    }
     const next = state.manifest.transitions.find(
-      (transition) =>
-        Date.parse(transition.at) > Date.now() + clockOffsetMs.current,
+      (transition) => Date.parse(transition.at) > serverNow,
     );
     if (!next) return;
     const boundaryAt = Date.parse(next.at);
