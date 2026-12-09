@@ -13,6 +13,21 @@
     "indentStyle": "space",
     "indentWidth": 2
   },
+  "overrides": [
+    {
+      "includes": [
+        "openspec/**/*.md",
+        ".agents/skills/openspec-*/SKILL.md",
+        ".cursor/commands/opsx-*.md",
+        ".cursor/skills/openspec-*/SKILL.md",
+        ".opencode/commands/opsx-*.md",
+        ".opencode/skills/openspec-*/SKILL.md"
+      ],
+      "formatter": {
+        "enabled": false
+      }
+    }
+  ],
   "linter": {
     "enabled": true,
     "rules": {
