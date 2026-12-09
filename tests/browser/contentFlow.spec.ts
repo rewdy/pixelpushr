@@ -516,6 +516,7 @@ test("upload media and publish an ordered playlist through the real API", async 
   await page.getByRole("button", { name: "Add media" }).click();
   await page.getByRole("button", { name: "Add brand.png" }).click();
   await page.getByRole("button", { name: "Save playlist" }).click();
+  await expect(page.getByText("Playlist saved.")).toBeVisible();
   await page.goto("/displays");
   await page.getByRole("link", { name: "Assign playlists" }).click();
   await page.getByRole("button", { name: "Add playlist" }).click();
