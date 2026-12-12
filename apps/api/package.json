@@ -4,18 +4,21 @@
   "type": "module",
   "scripts": {
     "dev": "bun --watch src/local.ts",
-    "build": "bun build src/lambda.ts src/migrateLambda.ts src/cleanupLambda.ts --outdir dist --target node",
+    "build": "bun build src/lambda.ts src/migrateLambda.ts src/cleanupLambda.ts src/dynamoLambda.ts src/dynamoCleanupLambda.ts src/importLambda.ts --outdir dist --target node",
     "typecheck": "tsc -p tsconfig.json",
     "db:generate": "drizzle-kit generate",
+    "db:dynamo:init": "bun src/dynamo/initLocal.ts",
     "db:migrate": "bun src/db/migrate.ts",
     "storage:init": "bun src/media/initFloci.ts",
     "media:cleanup": "bun src/media/cleanupLocal.ts"
   },
   "dependencies": {
     "@aws-sdk/client-cognito-identity-provider": "^3.883.0",
+    "@aws-sdk/client-dynamodb": "^3.1189.0",
     "@aws-sdk/client-s3": "^3.883.0",
     "@aws-sdk/client-secrets-manager": "^3.1141.0",
     "@aws-sdk/client-sesv2": "^3.883.0",
+    "@aws-sdk/lib-dynamodb": "^3.1189.0",
     "@aws-sdk/s3-request-presigner": "^3.883.0",
     "@hono/node-server": "^1.19.1",
     "@js-temporal/polyfill": "^0.5.1",

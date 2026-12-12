@@ -1,6 +1,8 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { createWriteStream } from "node:fs";
 import { copyFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
+import { Writable } from "node:stream";
 import { checkSmallObjectSize, type MediaStorage } from "./storage";
 
 export type LocalMediaStorage = MediaStorage & {
@@ -58,7 +60,9 @@ export const createLocalStorage = (
     writeUpload: async (key, mimeType, request) => {
       const path = pathFor(key);
       await mkdir(join(directory, key.slice(0, 36)), { recursive: true });
-      await Bun.write(path, request);
+      if (request.body)
+        await request.body.pipeTo(Writable.toWeb(createWriteStream(path)));
+      else await Bun.write(path, new Uint8Array());
       await Bun.write(`${path}.type`, mimeType);
     },
     head: async (key) => {

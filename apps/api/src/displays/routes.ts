@@ -1,12 +1,7 @@
 import { createHash } from "node:crypto";
-import type {
-  ManifestItem,
-  OverrideWindow,
-  PlayerManifest,
-} from "@pixelpushr/contracts/manifest";
+import type { PlayerManifest } from "@pixelpushr/contracts/manifest";
 import { and, asc, eq, sql } from "drizzle-orm";
 import type { Hono } from "hono";
-import { z } from "zod";
 import { getAdmin } from "../auth/guard";
 import type { Database } from "../db/client";
 import { firstRow } from "../db/rows";
@@ -23,105 +18,28 @@ import { ApiError } from "../http/errors";
 import { parsePagination } from "../http/pagination";
 import { parseJsonBody } from "../http/validation";
 import type { MediaStorage } from "../media/storage";
-import { coalesceWindows, occurrenceWindows } from "./recurrence";
 import {
-  localDateTimeSchema,
-  recurrenceFields,
-  validateRecurrence,
-} from "./recurrenceValidation";
-import {
-  activeOverride,
-  localTimeToInstant,
-  overrideTransitions,
-} from "./schedules";
+  alwaysSchema,
+  assignmentVersion,
+  displaySchema,
+  editAssignmentSchema,
+  editSchedule,
+  overrideSchema,
+  previewSchedule,
+  scheduledSchema,
+  schedulePreviewSchema,
+  serializeAssignment,
+} from "./assignmentSettings";
+import { buildManifest } from "./manifest";
+import { registerPlayerRoutes } from "./playerRoutes";
+import { validateRecurrence } from "./recurrenceValidation";
+import { localTimeToInstant } from "./schedules";
 
 type DisplayDependencies = {
   db: Database["db"];
   storage: MediaStorage;
   publicWebUrl: string;
 };
-const displaySchema = z.object({ name: z.string().trim().min(1).max(160) });
-const alwaysSchema = z
-  .object({ playlistIds: z.array(z.uuid()).max(100) })
-  .refine(
-    (value) => new Set(value.playlistIds).size === value.playlistIds.length,
-    "Each playlist can be assigned only once in the always queue",
-  );
-const heartbeatSchema = z.object({
-  health: z.enum(["playing", "empty", "error"]),
-  itemId: z.string().nullable().optional(),
-});
-const scheduledSchema = z.strictObject({
-  playlistId: z.uuid(),
-  startLocal: localDateTimeSchema,
-  endLocal: localDateTimeSchema,
-  ...recurrenceFields,
-  position: z.number().int().min(0).max(1000).default(0),
-});
-const overrideSchema = z
-  .strictObject({
-    playlistId: z.uuid(),
-    startLocal: localDateTimeSchema.optional(),
-    endLocal: localDateTimeSchema,
-    ...recurrenceFields,
-    activateNow: z.boolean().default(false),
-    priority: z.number().int().min(0).max(1000).default(0),
-  })
-  .refine(
-    (value) =>
-      (!value.activateNow || value.recurrence === "none") &&
-      (value.activateNow || !!value.startLocal),
-    "Repeating overrides require a start time and cannot Activate now",
-  );
-const schedulePreviewSchema = z.strictObject({
-  assignmentId: z.uuid().optional(),
-  mode: z.enum(["scheduled", "override"]),
-  startLocal: localDateTimeSchema,
-  endLocal: localDateTimeSchema,
-  ...recurrenceFields,
-});
-const editAssignmentSchema = z.strictObject({
-  expectedVersion: z.string().min(1),
-  startLocal: localDateTimeSchema.optional(),
-  endLocal: localDateTimeSchema.optional(),
-  recurrence: z.enum(["none", "daily", "weekly", "monthly"]).optional(),
-  repeatInterval: recurrenceFields.repeatInterval.nullable(),
-  weekdays: recurrenceFields.weekdays.nullable(),
-  monthDay: recurrenceFields.monthDay.nullable(),
-  monthOrdinal: recurrenceFields.monthOrdinal.nullable(),
-  monthWeekday: recurrenceFields.monthWeekday.nullable(),
-  lastOccurrenceDate: recurrenceFields.lastOccurrenceDate.nullable(),
-  priority: z.number().int().min(0).max(1000).optional(),
-});
-const assignmentVersion = (
-  assignment: typeof assignments.$inferSelect,
-  schedule: typeof scheduleRules.$inferSelect,
-) =>
-  createHash("sha256")
-    .update(
-      JSON.stringify({
-        id: assignment.id,
-        displayId: assignment.displayId,
-        playlistId: assignment.playlistId,
-        mode: assignment.mode,
-        position: assignment.position,
-        priority: assignment.priority,
-        enabled: assignment.enabled,
-        scheduleRuleId: assignment.scheduleRuleId,
-        recurrence: schedule.recurrence,
-        startAt: schedule.startAt.toISOString(),
-        endAt: schedule.endAt.toISOString(),
-        timezone: schedule.timezone,
-        repeatInterval: schedule.repeatInterval,
-        weekdays: schedule.weekdays,
-        monthDay: schedule.monthDay,
-        monthOrdinal: schedule.monthOrdinal,
-        monthWeekday: schedule.monthWeekday,
-        lastOccurrenceDate: schedule.lastOccurrenceDate,
-        recurrenceUntil: schedule.recurrenceUntil?.toISOString() ?? null,
-      }),
-    )
-    .digest("hex");
 const hashToken = (token: string) =>
   createHash("sha256").update(token).digest("hex");
 const playerUrl = (base: string, token: string) =>
@@ -166,115 +84,7 @@ export const resolveAlwaysManifest = async (
       asc(playlistItems.position),
       asc(playlistItems.id),
     );
-  const toItem = ({
-    assignment,
-    playlist,
-    item,
-    asset,
-  }: (typeof rows)[number]): ManifestItem => ({
-    id: `${assignment.id}:${item.id}`,
-    playlistId: playlist.id,
-    assetId: asset.id,
-    kind: asset.kind,
-    url: storage.publicUrl(asset.objectKey),
-    imageDurationMs: item.imageDurationMs,
-    videoMode: item.videoMode,
-    repeatDurationMs: item.repeatDurationMs,
-    ...(asset.kind === "video" && {
-      audioEnabled: item.audioEnabled,
-      ...(asset.thumbnailKey && {
-        thumbnailUrl: storage.publicUrl(asset.thumbnailKey),
-      }),
-    }),
-  });
-  const lookaheadEnd = new Date(at.getTime() + 14 * 86_400_000);
-  const appendSchedules = new Map(
-    rows.flatMap(({ assignment, schedule }) =>
-      assignment.mode === "scheduled" && schedule
-        ? [[assignment.id, schedule] as const]
-        : [],
-    ),
-  );
-  const appendWindows = [...appendSchedules].flatMap(
-    ([assignmentId, schedule]) =>
-      coalesceWindows(
-        occurrenceWindows(schedule, organization.timezone, at, lookaheadEnd),
-      ).map(({ start, end }) => ({
-        assignmentId,
-        startAt: start.toISOString(),
-        endAt: end.toISOString(),
-      })),
-  );
-  const activeAppendIds = new Set(
-    appendWindows
-      .filter(({ startAt }) => Date.parse(startAt) <= at.getTime())
-      .map(({ assignmentId }) => assignmentId),
-  );
-  const normalQueue: ManifestItem[] = rows
-    .filter(
-      ({ assignment }) =>
-        assignment.mode === "always" || activeAppendIds.has(assignment.id),
-    )
-    .sort(
-      (left, right) =>
-        Number(left.assignment.mode !== "always") -
-        Number(right.assignment.mode !== "always"),
-    )
-    .map(toItem);
-  const overrides = new Map<
-    string,
-    {
-      priority: number;
-      schedule: typeof scheduleRules.$inferSelect;
-      queue: ManifestItem[];
-    }
-  >();
-  for (const row of rows) {
-    if (row.assignment.mode !== "override" || !row.schedule) continue;
-    const existing = overrides.get(row.assignment.id);
-    if (existing) existing.queue.push(toItem(row));
-    else
-      overrides.set(row.assignment.id, {
-        priority: row.assignment.priority,
-        schedule: row.schedule,
-        queue: [toItem(row)],
-      });
-  }
-  const overrideWindows: OverrideWindow[] = [...overrides].flatMap(
-    ([assignmentId, { priority, schedule, queue }]) =>
-      coalesceWindows(
-        occurrenceWindows(schedule, organization.timezone, at, lookaheadEnd),
-      ).map(({ start, end }) => ({
-        assignmentId,
-        priority,
-        startAt: start.toISOString(),
-        endAt: end.toISOString(),
-        queue,
-      })),
-  );
-  overrideWindows.sort(
-    (left, right) =>
-      left.startAt.localeCompare(right.startAt) ||
-      right.priority - left.priority ||
-      left.assignmentId.localeCompare(right.assignmentId),
-  );
-  const override = activeOverride(overrideWindows, at);
-  const transitions = overrideTransitions(overrideWindows, at);
-  const version = createHash("sha256")
-    .update(JSON.stringify({ normalQueue, overrideWindows }))
-    .digest("hex");
-  return {
-    display: { id: display.id, name: display.name },
-    version,
-    serverTime: at.toISOString(),
-    normalQueue,
-    activeQueue: override?.queue ?? normalQueue,
-    override,
-    overrideWindows,
-    transitions,
-    appendWindows,
-    timezone: organization.timezone,
-  };
+  return buildManifest(rows, display, organization, storage, at);
 };
 
 /** Registers administrator display management and public player endpoints. */
@@ -439,81 +249,22 @@ export const registerDisplayRoutes = (
           .for("update");
         if (!schedule)
           throw new ApiError(404, "not_found", "Assignment schedule not found");
-        if (assignmentVersion(assignment, schedule) !== body.expectedVersion)
-          throw new ApiError(
-            409,
-            "conflict",
-            "Assignment changed; reload its settings before saving",
-          );
-        if (assignment.mode !== "override" && body.priority !== undefined)
-          throw new ApiError(
-            400,
-            "invalid_request",
-            "Priority applies only to Overrides",
-          );
-        if (Object.keys(body).length === 1) {
+        const changes = editSchedule(assignment, schedule, body);
+        if (!changes) {
           const playlist = await transaction.query.playlists.findFirst({
             where: eq(playlists.id, assignment.playlistId),
           });
           return context.json({
-            assignment: {
-              ...assignment,
-              playlistName: playlist?.name ?? "",
+            assignment: serializeAssignment(
+              assignment,
               schedule,
-              version: assignmentVersion(assignment, schedule),
-            },
+              playlist?.name ?? "",
+            ),
           });
         }
-        const recurrence = body.recurrence ?? schedule.recurrence;
-        const frequencyChanged = recurrence !== schedule.recurrence;
-        const retained = <T>(
-          newValue: T | null | undefined,
-          oldValue: T | null,
-        ) =>
-          newValue === undefined
-            ? frequencyChanged
-              ? undefined
-              : (oldValue ?? undefined)
-            : (newValue ?? undefined);
-        let startAt: Date;
-        let endAt: Date;
-        try {
-          startAt = body.startLocal
-            ? localTimeToInstant(body.startLocal, schedule.timezone)
-            : schedule.startAt;
-          endAt = body.endLocal
-            ? localTimeToInstant(body.endLocal, schedule.timezone)
-            : schedule.endAt;
-        } catch {
-          throw new ApiError(
-            400,
-            "invalid_request",
-            "Invalid local schedule time",
-          );
-        }
-        const next = validateRecurrence(
-          {
-            recurrence,
-            repeatInterval: retained(
-              body.repeatInterval,
-              schedule.repeatInterval,
-            ),
-            weekdays: retained(body.weekdays, schedule.weekdays),
-            monthDay: retained(body.monthDay, schedule.monthDay),
-            monthOrdinal: retained(body.monthOrdinal, schedule.monthOrdinal),
-            monthWeekday: retained(body.monthWeekday, schedule.monthWeekday),
-            lastOccurrenceDate: retained(
-              body.lastOccurrenceDate,
-              schedule.lastOccurrenceDate,
-            ),
-          },
-          startAt,
-          endAt,
-          schedule.timezone,
-        );
         const [savedSchedule] = await transaction
           .update(scheduleRules)
-          .set({ ...next, startAt, endAt })
+          .set(changes)
           .where(eq(scheduleRules.id, schedule.id))
           .returning();
         if (!savedSchedule) throw new Error("Schedule update returned no row");
@@ -570,84 +321,7 @@ export const registerDisplayRoutes = (
       )
       .innerJoin(playlists, eq(playlists.id, assignments.playlistId))
       .where(eq(assignments.displayId, display.id));
-    const edited = saved.find(
-      ({ assignment }) => assignment.id === body.assignmentId,
-    );
-    if (body.assignmentId && !edited)
-      throw new ApiError(404, "not_found", "Assignment schedule not found");
-
-    const timezone = edited?.schedule.timezone ?? organization.timezone;
-    let startAt: Date;
-    let endAt: Date;
-    try {
-      startAt = localTimeToInstant(body.startLocal, timezone);
-      endAt = localTimeToInstant(body.endLocal, timezone);
-    } catch {
-      throw new ApiError(400, "invalid_request", "Invalid local schedule time");
-    }
-    const rule = {
-      ...validateRecurrence(body, startAt, endAt, timezone),
-      startAt,
-      endAt,
-      timezone,
-      recurrenceUntil: edited?.schedule.recurrenceUntil ?? null,
-    };
-    const from = new Date(Math.max(Date.now(), startAt.getTime()));
-    const through = new Date(from.getTime() + 90 * 86_400_000);
-    const occurrences = occurrenceWindows(
-      rule,
-      organization.timezone,
-      from,
-      through,
-    ).sort((left, right) => left.start.getTime() - right.start.getTime());
-    const overlapsItself = occurrences.some((window, index) => {
-      const previous = occurrences[index - 1];
-      return previous && window.start < previous.end;
-    });
-    const windows = coalesceWindows(occurrences);
-    const overlaps =
-      (edited?.assignment.mode ?? body.mode) === "scheduled"
-        ? saved.flatMap(({ assignment, schedule, name }) => {
-            if (
-              !assignment.enabled ||
-              assignment.mode !== "scheduled" ||
-              assignment.id === body.assignmentId
-            )
-              return [];
-            const other = occurrenceWindows(
-              schedule,
-              organization.timezone,
-              from,
-              through,
-            );
-            for (const window of windows) {
-              const match = other.find(
-                ({ start, end }) => start < window.end && end > window.start,
-              );
-              if (match)
-                return [
-                  {
-                    assignmentId: assignment.id,
-                    playlistName: name,
-                    start: new Date(
-                      Math.max(window.start.getTime(), match.start.getTime()),
-                    ),
-                    end: new Date(
-                      Math.min(window.end.getTime(), match.end.getTime()),
-                    ),
-                  },
-                ];
-            }
-            return [];
-          })
-        : [];
-    return context.json({
-      timezone: organization.timezone,
-      windows: windows.slice(0, 3),
-      overlapsItself,
-      overlaps,
-      through,
-    });
+    return context.json(previewSchedule(saved, organization, body));
   });
 
   app.post("/admin/displays/:id/schedules", async (context) => {
@@ -931,31 +605,26 @@ export const registerDisplayRoutes = (
     return context.json({ updated: true });
   });
 
-  app.get("/player/:token/manifest", async (context) => {
-    const display = await db.query.displays.findFirst({
-      where: eq(
-        displays.playerTokenHash,
-        hashToken(context.req.param("token")),
-      ),
-    });
-    if (!display) throw new ApiError(404, "not_found", "Display not found");
-    context.header("cache-control", "no-store");
-    return context.json(await resolveAlwaysManifest(db, storage, display));
-  });
-
-  app.post("/player/:token/heartbeat", async (context) => {
-    const display = await db.query.displays.findFirst({
-      where: eq(
-        displays.playerTokenHash,
-        hashToken(context.req.param("token")),
-      ),
-    });
-    if (!display) throw new ApiError(404, "not_found", "Display not found");
-    const body = await parseJsonBody(context, heartbeatSchema);
-    await db
-      .update(displays)
-      .set({ lastSeenAt: new Date(), lastHealth: JSON.stringify(body) })
-      .where(eq(displays.id, display.id));
-    return context.json({ received: true });
+  registerPlayerRoutes(app, {
+    async manifest(token) {
+      const display = await db.query.displays.findFirst({
+        where: eq(displays.playerTokenHash, hashToken(token)),
+      });
+      return display && resolveAlwaysManifest(db, storage, display);
+    },
+    async heartbeat(token, readHealth) {
+      const display = await db.query.displays.findFirst({
+        where: eq(displays.playerTokenHash, hashToken(token)),
+      });
+      if (!display) return false;
+      await db
+        .update(displays)
+        .set({
+          lastSeenAt: new Date(),
+          lastHealth: JSON.stringify(await readHealth()),
+        })
+        .where(eq(displays.id, display.id));
+      return true;
+    },
   });
 };

@@ -42,14 +42,40 @@ resource "aws_acm_certificate_validation" "site" {
 }
 
 module "platform" {
-  source                     = "./modules/platform"
-  region                     = local.region
-  environment                = local.environment
-  domain_name                = local.domain_name
-  route53_zone_id            = data.aws_route53_zone.site.zone_id
-  cloudfront_certificate_arn = aws_acm_certificate_validation.site.certificate_arn
-  mail_from                  = local.mail_from
-  initial_owner_email        = local.initial_owner_email
-  lambda_zip_path            = local.lambda_zip_path
-  vpc_cidr                   = local.vpc_cidr
+  source                      = "./modules/platform"
+  region                      = local.region
+  environment                 = local.environment
+  domain_name                 = local.domain_name
+  route53_zone_id             = data.aws_route53_zone.site.zone_id
+  cloudfront_certificate_arn  = aws_acm_certificate_validation.site.certificate_arn
+  mail_from                   = local.mail_from
+  initial_owner_email         = local.initial_owner_email
+  lambda_zip_path             = local.lambda_zip_path
+  vpc_cidr                    = local.vpc_cidr
+  database_phase              = var.database_phase
+  maintenance_mode            = var.maintenance_mode
+  allow_legacy_retirement     = var.allow_legacy_retirement
+  dynamodb_restore_table_name = var.dynamodb_restore_table_name
+}
+
+
+variable "database_phase" {
+  type    = string
+  default = "postgres"
+}
+
+variable "maintenance_mode" {
+  type    = bool
+  default = false
+}
+
+variable "allow_legacy_retirement" {
+  type    = bool
+  default = false
+}
+
+
+variable "dynamodb_restore_table_name" {
+  type    = string
+  default = ""
 }

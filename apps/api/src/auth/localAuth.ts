@@ -1,26 +1,21 @@
-import { eq } from "drizzle-orm";
 import { jwtVerify, SignJWT } from "jose";
 import type { Database } from "../db/client";
-import { users } from "../db/schema";
+import type { IdentityRepository } from "../dynamo/identity";
 import { ApiError } from "../http/errors";
+import { createPgIdentity } from "./pgIdentity";
 import type { AuthProvider } from "./provider";
 
-/** Implements a development-only identity provider backed by PostgreSQL. */
-export const createLocalAuth = (
-  db: Database["db"],
+/** Implements a development identity provider using the application account store. */
+export const createLocalAccountAuth = (
+  accounts: Pick<IdentityRepository, "createUser" | "userByEmail">,
   secret: string,
 ): AuthProvider => {
   const key = new TextEncoder().encode(secret);
   return {
     signUp: async (email, password) => {
       const normalized = email.trim().toLowerCase();
-      const existing = await db.query.users.findFirst({
-        where: eq(users.email, normalized),
-      });
-      if (existing)
-        throw new ApiError(409, "conflict", "Account already exists");
       const subject = crypto.randomUUID();
-      await db.insert(users).values({
+      await accounts.createUser({
         subject,
         email: normalized,
         localPasswordHash: await Bun.password.hash(password),
@@ -29,9 +24,7 @@ export const createLocalAuth = (
     },
     confirm: async () => undefined,
     signIn: async (email, password) => {
-      const user = await db.query.users.findFirst({
-        where: eq(users.email, email.trim().toLowerCase()),
-      });
+      const user = await accounts.userByEmail(email);
       if (
         !user?.localPasswordHash ||
         !(await Bun.password.verify(password, user.localPasswordHash))
@@ -62,3 +55,7 @@ export const createLocalAuth = (
     },
   };
 };
+
+/** Connects the local identity provider to the legacy runtime. */
+export const createLocalAuth = (db: Database["db"], secret: string) =>
+  createLocalAccountAuth(createPgIdentity(db), secret);

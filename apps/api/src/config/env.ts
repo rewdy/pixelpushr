@@ -8,7 +8,7 @@ const schema = z
       .regex(/^[0-9a-f]{64}$/i, "Expected a 32-byte hex key")
       .optional(),
     AUTH_MODE: z.enum(["local", "cognito"]).default("local"),
-    DATABASE_URL: z.url(),
+    MAINTENANCE_MODE: z.enum(["on", "off"]).default("off"),
     INITIAL_OWNER_EMAIL: z.email().toLowerCase().optional(),
     LOCAL_AUTH_SECRET: z.string().min(32).optional(),
     AWS_REGION: z.string().optional(),
@@ -102,10 +102,15 @@ const schema = z
       });
   });
 
-export type AppConfig = z.infer<typeof schema>;
+const postgresSchema = schema.safeExtend({ DATABASE_URL: z.url() });
+export type CommonConfig = z.infer<typeof schema>;
+export type AppConfig = z.infer<typeof postgresSchema>;
 
 /** Parses process configuration before the server accepts requests. */
-export const readConfig = (source: NodeJS.ProcessEnv): AppConfig => {
+const parse = <Result>(
+  schema: z.ZodType<Result>,
+  source: NodeJS.ProcessEnv,
+): Result => {
   const result = schema.safeParse(source);
   if (!result.success)
     throw new Error(
@@ -113,3 +118,11 @@ export const readConfig = (source: NodeJS.ProcessEnv): AppConfig => {
     );
   return result.data;
 };
+
+/** Reads the shared service configuration for a DynamoDB runtime. */
+export const readCommonConfig = (source: NodeJS.ProcessEnv) =>
+  parse(schema, source);
+
+/** Reads the shared and PostgreSQL configuration for the legacy runtime. */
+export const readConfig = (source: NodeJS.ProcessEnv): AppConfig =>
+  parse(postgresSchema, source);
