@@ -15,3 +15,7 @@ output "database_phase" { value = var.database_phase }
 output "maintenance_mode" { value = var.maintenance_mode }
 
 output "dynamodb_restore_table_name" { value = var.dynamodb_restore_table_name }
+
+output "postgres_api_lambda_name" { value = try(aws_lambda_function.api[0].function_name, null) }
+
+output "postgres_cleanup_lambda_name" { value = try(aws_lambda_function.media_cleanup[0].function_name, null) }
