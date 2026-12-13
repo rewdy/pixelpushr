@@ -101,10 +101,9 @@ The `import-dynamodb` operation enters maintenance, waits out the legacy
 API and cleanup invocation timeouts, and verifies the import. Both databases
 stay read-only afterward, with player traffic on PostgreSQL. Use
 `resume-postgres` to abort or end the maintenance window. Run these operations
-from `main` only, during a scheduled maintenance window. Have a reviewed
-workflow for the traffic switch and write enablement available before starting
-an import intended to proceed directly to cutover. Traffic switch, restore
-and retirement still require their own reviewed operations.
+from `main` only, during a scheduled maintenance window. Traffic switching,
+write enablement and rollback are separate GitHub workflow operations.
+Restore and retirement require follow-up workflow operations.
 
 | Phase      | API and cleanup target                                                              | PostgreSQL and VPC          |
 | ---------- | ----------------------------------------------------------------------------------- | --------------------------- |
@@ -134,15 +133,20 @@ has no source resources. For an existing installation, follow this order.
    fails, PostgreSQL remains frozen. Retry against the same frozen source or
    run `resume-postgres` to restore normal operation. If the source changes
    after an import attempt, use a fresh target for the next attempt.
-5. Keep maintenance on and switch to `dynamodb`. Verify the public route and
-   compare manifests using the same effective time. Preserve the source backup.
-   If the checks fail or the window expires, switch to `stage` with maintenance
-   still on, verify the source manifest, then lift maintenance on the source.
-6. Enable DynamoDB writes only after the read-only checks pass. Test owner
-   login, invitations, upload, replacement, playback and heartbeat using the
-   existing domain. Confirm there is one scheduled cleanup target. Set
-   `PIXELPUSHR_DATABASE_PHASE` to match the applied phase before routine
-   deployments resume.
+5. Run `switch-to-dynamodb`. It requires a verified import and keeps both
+   databases in maintenance while routing the API and cleanup to DynamoDB.
+   The workflow compares the public manifests to the frozen source at the
+   server timestamps returned by the live player endpoint.
+6. Once the read-only check succeeds, run `enable-dynamodb-writes`. It repeats
+   the public manifest checks before enabling writes and scheduled cleanup.
+   Test owner login, invitations, upload, replacement, playback and heartbeat.
+   Set `PIXELPUSHR_DATABASE_PHASE` to `dynamodb` after verification so routine
+   deployments use the deployed phase. If the read-only checks fail or the
+   window expires before enabling writes, run `rollback-to-postgres` and then
+   `resume-postgres`. Resuming PostgreSQL invalidates the import verification.
+   The enablement workflow records DynamoDB write authority before applying
+   the change. If that apply is interrupted, retry enablement after reviewing
+   the failure. PostgreSQL stays frozen once this record exists.
 7. After DynamoDB accepts writes, roll back to a DynamoDB-compatible application
    artifact with the current table. For table recovery, restore to a new table,
    verify its keys, table permissions, TTL, deletion protection and point-in-time

@@ -19,3 +19,11 @@ output "dynamodb_restore_table_name" { value = var.dynamodb_restore_table_name }
 output "postgres_api_lambda_name" { value = try(aws_lambda_function.api[0].function_name, null) }
 
 output "postgres_cleanup_lambda_name" { value = try(aws_lambda_function.media_cleanup[0].function_name, null) }
+
+output "production_api_id" { value = aws_apigatewayv2_api.api.id }
+
+output "production_cleanup_rule" { value = aws_cloudwatch_event_rule.media_cleanup.name }
+
+output "dynamodb_api_lambda_name" { value = try(aws_lambda_function.dynamo["api"].function_name, null) }
+
+output "dynamodb_cleanup_lambda_name" { value = try(aws_lambda_function.dynamo["cleanup"].function_name, null) }

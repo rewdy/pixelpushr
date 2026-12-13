@@ -146,6 +146,41 @@ test("rehearses frozen PostgreSQL import and verifies the existing session and d
           at,
         ),
       ).rejects.toThrow("differs from its source");
+      let publicManifest = expected;
+      const publicServer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(request) {
+          if (new URL(request.url).pathname !== `/api/player/${token}/manifest`)
+            return new Response(null, { status: 404 });
+          return Response.json(publicManifest);
+        },
+      });
+      try {
+        expect(
+          await verifyImportedManifests(
+            db,
+            table,
+            snapshot.screens,
+            storage,
+            new Date(),
+            publicServer.url.href,
+          ),
+        ).toBe(1);
+        publicManifest = { ...expected, version: "incorrect" };
+        await expect(
+          verifyImportedManifests(
+            db,
+            table,
+            snapshot.screens,
+            storage,
+            new Date(),
+            publicServer.url.href,
+          ),
+        ).rejects.toThrow("differs from its source");
+      } finally {
+        publicServer.stop(true);
+      }
       expect(await importSnapshot(snapshot, table)).toEqual(report);
       await expect(
         importSnapshot(

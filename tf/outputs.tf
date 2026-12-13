@@ -19,3 +19,11 @@ output "dynamodb_restore_table_name" { value = module.platform.dynamodb_restore_
 output "postgres_api_lambda_name" { value = module.platform.postgres_api_lambda_name }
 
 output "postgres_cleanup_lambda_name" { value = module.platform.postgres_cleanup_lambda_name }
+
+output "production_api_id" { value = module.platform.production_api_id }
+
+output "production_cleanup_rule" { value = module.platform.production_cleanup_rule }
+
+output "dynamodb_api_lambda_name" { value = module.platform.dynamodb_api_lambda_name }
+
+output "dynamodb_cleanup_lambda_name" { value = module.platform.dynamodb_cleanup_lambda_name }
