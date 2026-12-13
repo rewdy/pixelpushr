@@ -37,6 +37,10 @@ echo "Draining source invocations for $((max_timeout + 5)) seconds."
 sleep "$((max_timeout + 5))"
 verify_frozen_route
 
+# Only a successful verification in this attempt may authorize a switch.
+table="$(terraform -chdir=tf output -raw dynamodb_table_name)"
+aws dynamodb delete-item --table-name "$table"   --key '{"pk":{"S":"MIGRATION"},"sk":{"S":"VERIFIED"}}'
+
 # Keep raw Lambda errors out of the public Actions log.
 AWS_MAX_ATTEMPTS=1 aws lambda invoke --function-name "$importer" --cli-read-timeout 650   --cli-binary-format raw-in-base64-out --payload '{"sourceWritesDrained":true}'   "$RUNNER_TEMP/dynamodb-import-result.json" > "$RUNNER_TEMP/dynamodb-import-status.json"
 

@@ -136,9 +136,9 @@ run "switch_keep_source" {
       length(aws_db_instance.main) == 1 &&
       aws_lambda_function.api[0].environment[0].variables["MAINTENANCE_MODE"] == "on" &&
       aws_lambda_function.dynamo["api"].environment[0].variables["MAINTENANCE_MODE"] == "on" &&
-      length(aws_lambda_function.import) == 0
+      length(aws_lambda_function.import) == 1
     )
-    error_message = "The cutover phase must keep the source frozen until retirement and remove the temporary importer."
+    error_message = "The cutover phase must keep the source frozen until retirement and retain the importer for read-only verification."
   }
 }
 

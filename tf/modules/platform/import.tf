@@ -1,5 +1,5 @@
 locals {
-  import_enabled = var.database_phase == "stage"
+  import_enabled = contains(["stage", "dynamodb"], var.database_phase)
 }
 
 resource "aws_iam_role" "import" {
@@ -54,6 +54,8 @@ resource "aws_lambda_function" "import" {
   environment {
     variables = merge(local.lambda_environment, {
       DYNAMODB_TABLE_NAME = aws_dynamodb_table.content[0].name
+      DATABASE_PHASE      = var.database_phase
+      CUTOVER_MAINTENANCE = var.maintenance_mode ? "on" : "off"
     })
   }
   vpc_config {
