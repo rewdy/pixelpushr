@@ -97,9 +97,14 @@ repository variable `PIXELPUSHR_DATABASE_PHASE` to `stage` after staging
 succeeds so routine deployments use the deployed phase.
 
 Routine deployments reject deletions, replacements and database phase changes.
-The subsequent freeze, import, switch, restore and retirement steps describe
-operator gates for follow-up GitHub workflow operations. Those operations
-must be implemented and reviewed before running those phases.
+The `import-dynamodb` operation enters maintenance, waits out the legacy
+API and cleanup invocation timeouts, and verifies the import. Both databases
+stay read-only afterward, with player traffic on PostgreSQL. Use
+`resume-postgres` to abort or end the maintenance window. Run these operations
+from `main` only, during a scheduled maintenance window. Have a reviewed
+workflow for the traffic switch and write enablement available before starting
+an import intended to proceed directly to cutover. Traffic switch, restore
+and retirement still require their own reviewed operations.
 
 | Phase      | API and cleanup target                                                              | PostgreSQL and VPC          |
 | ---------- | ----------------------------------------------------------------------------------- | --------------------------- |
@@ -119,17 +124,16 @@ has no source resources. For an existing installation, follow this order.
 2. Run the `stage-dynamodb` workflow to add the staging resources. Confirm the plan leaves the serving stack in place
    and the target uses the original session key, Cognito pool, domain and media
    bucket. Rehearse the import against a disposable target first.
-3. Use the reviewed maintenance operation to apply the `stage` plan with `maintenance_mode=true`. Verify a player
-   manifest still returns successfully and admin writes and heartbeats return
-   503 with Retry-After. Wait for deployment propagation and in-flight requests,
-   including the legacy cleanup job's execution timeout, to drain. Never run
-   a schema migration or allow out-of-band SQL writes during the freeze.
-4. Use the reviewed import operation to invoke the function from the `import_lambda_name` output with payload
-   `{"sourceWritesDrained":true}`. Use a read timeout long enough for its
-   configured runtime and check both Lambda invocation status and the JSON
-   response. Record the snapshot digest and per-collection counts. Repeat with
-   the same frozen source if an invocation is interrupted. If the source has
-   changed, use a fresh target for the next rehearsal or cutover attempt.
+3. Run `import-dynamodb`. The workflow verifies that the production write
+   guard is returning HTTP 503 and waits for in-flight API and cleanup
+   invocations to drain before importing. Player manifests remain available.
+   Avoid out-of-band PostgreSQL writes while maintenance is active.
+4. Review the workflow summary and download the `dynamodb-import-report`
+   artifact. The report contains the source digest, per-collection counts and
+   the number of display manifests compared at a common time. If the import
+   fails, PostgreSQL remains frozen. Retry against the same frozen source or
+   run `resume-postgres` to restore normal operation. If the source changes
+   after an import attempt, use a fresh target for the next attempt.
 5. Keep maintenance on and switch to `dynamodb`. Verify the public route and
    compare manifests using the same effective time. Preserve the source backup.
    If the checks fail or the window expires, switch to `stage` with maintenance

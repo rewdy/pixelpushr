@@ -15,3 +15,7 @@ output "database_phase" { value = module.platform.database_phase }
 output "maintenance_mode" { value = module.platform.maintenance_mode }
 
 output "dynamodb_restore_table_name" { value = module.platform.dynamodb_restore_table_name }
+
+output "postgres_api_lambda_name" { value = module.platform.postgres_api_lambda_name }
+
+output "postgres_cleanup_lambda_name" { value = module.platform.postgres_cleanup_lambda_name }

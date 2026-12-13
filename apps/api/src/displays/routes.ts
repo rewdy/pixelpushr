@@ -48,7 +48,7 @@ const playerUrl = (base: string, token: string) =>
 /** Builds the display's deterministic normal queue at a server-authoritative instant. */
 export const resolveAlwaysManifest = async (
   db: Database["db"],
-  storage: MediaStorage,
+  storage: Pick<MediaStorage, "publicUrl">,
   display: typeof displays.$inferSelect,
   at = new Date(),
 ): Promise<PlayerManifest> => {

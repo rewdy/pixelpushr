@@ -27,7 +27,7 @@ resource "aws_iam_role_policy" "import" {
       { Effect = "Allow", Action = ["secretsmanager:GetSecretValue"], Resource = aws_db_instance.main[0].master_user_secret[0].secret_arn },
       {
         Effect   = "Allow"
-        Action   = ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:BatchWriteItem", "dynamodb:ConditionCheckItem"]
+        Action   = ["dynamodb:GetItem", "dynamodb:BatchGetItem", "dynamodb:Query", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:BatchWriteItem", "dynamodb:ConditionCheckItem"]
         Resource = aws_dynamodb_table.content[0].arn
       },
     ]

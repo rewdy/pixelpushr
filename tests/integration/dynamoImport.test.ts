@@ -25,6 +25,7 @@ import { createDynamoSessionStore } from "../../apps/api/src/dynamo/sessions";
 import type { MediaStorage } from "../../apps/api/src/media/storage";
 import { importSnapshot } from "../../apps/api/src/migration/importSnapshot";
 import { readPostgresSnapshot } from "../../apps/api/src/migration/postgresSnapshot";
+import { verifyImportedManifests } from "../../apps/api/src/migration/verifyManifests";
 import { testDatabaseAdminUrl, testDynamoEndpoint } from "../config";
 import { browserRequest, webOrigin } from "../fixtures/authRequests";
 import { withDynamoTable } from "../helpers/dynamoTable";
@@ -130,6 +131,21 @@ test("rehearses frozen PostgreSQL import and verifies the existing session and d
       }
       const report = await importSnapshot(snapshot, table);
       expect(report.collections.assets).toBe(1);
+      expect(
+        await verifyImportedManifests(db, table, snapshot.screens, storage, at),
+      ).toBe(1);
+      await expect(
+        verifyImportedManifests(
+          db,
+          table,
+          snapshot.screens.map((display) => ({
+            ...display,
+            playerToken: "invalid",
+          })),
+          storage,
+          at,
+        ),
+      ).rejects.toThrow("differs from its source");
       expect(await importSnapshot(snapshot, table)).toEqual(report);
       await expect(
         importSnapshot(

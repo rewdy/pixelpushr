@@ -10,6 +10,8 @@ on:
         type: choice
         options:
           - stage-dynamodb
+          - import-dynamodb
+          - resume-postgres
   push:
     branches: [main]
 
@@ -43,10 +45,15 @@ jobs:
           terraform -chdir=tf validate
           terraform -chdir=tf test -filter=tests/dynamodb.tftest.hcl
       - run: bunx playwright install --with-deps chromium
+        if: inputs.operation != 'resume-postgres'
       - run: docker compose up -d --wait
+        if: inputs.operation != 'resume-postgres'
       - run: bun run --filter '@pixelpushr/api' storage:init
+        if: inputs.operation != 'resume-postgres'
       - run: bun run test:integration
+        if: inputs.operation != 'resume-postgres'
       - run: bun run test:browser --workers=1
+        if: inputs.operation != 'resume-postgres'
       - uses: actions/upload-artifact@v4
         with:
           name: release
@@ -93,13 +100,14 @@ jobs:
     if: >-
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' ||
-      (github.event_name == 'workflow_dispatch' && inputs.operation == 'stage-dynamodb'))
+      github.event_name == 'workflow_dispatch')
     needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
-      STAGE_DYNAMODB: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'stage-dynamodb' }}
-      TF_VAR_database_phase: ${{ (github.event_name == 'workflow_dispatch' && inputs.operation == 'stage-dynamodb') && 'stage' || vars.PIXELPUSHR_DATABASE_PHASE || 'postgres' }}
+      PRODUCTION_OPERATION: ${{ github.event_name == 'workflow_dispatch' && inputs.operation || 'deploy' }}
+      TF_VAR_database_phase: ${{ github.event_name == 'workflow_dispatch' && 'stage' || vars.PIXELPUSHR_DATABASE_PHASE || 'postgres' }}
+      TF_VAR_maintenance_mode: ${{ inputs.operation == 'import-dynamodb' }}
       TF_VAR_dynamodb_restore_table_name: ${{ vars.PIXELPUSHR_DYNAMODB_RESTORE_TABLE_NAME }}
       TF_VAR_allow_legacy_retirement: ${{ vars.PIXELPUSHR_DATABASE_PHASE == 'retired' }}
     environment: production
@@ -131,30 +139,47 @@ jobs:
           current="$(jq -r '.database_phase.value // "postgres"' <<< "$deployed")"
           maintenance="$(jq -r '.maintenance_mode.value // false' <<< "$deployed")"
           restored="$(jq -r '.dynamodb_restore_table_name.value // ""' <<< "$deployed")"
-          if [[ "$STAGE_DYNAMODB" == true ]]; then
-            if [[ "$maintenance" != false || -n "$restored" || ( "$current" != postgres && "$current" != stage ) ]]; then
-              echo "Staging requires a serving PostgreSQL deployment outside maintenance."
-              exit 1
-            fi
+          case "$PRODUCTION_OPERATION" in
+            stage-dynamodb)
+              if [[ "$maintenance" != false || -n "$restored" || ( "$current" != postgres && "$current" != stage ) ]]; then
+                echo "Staging requires a serving PostgreSQL deployment outside maintenance."
+                exit 1
+              fi
+              ;;
+            import-dynamodb|resume-postgres)
+              if [[ "$current" != stage || -n "$restored" ]] ||
+                ! jq -e '.using_dynamodb.value == false and (.import_lambda_name.value | type == "string")' <<< "$deployed" >/dev/null; then
+                echo "This operation requires the staging phase with PostgreSQL serving."
+                exit 1
+              fi
+              ;;
+            deploy)
+              if [[ "$maintenance" != false || "$current" != "$TF_VAR_database_phase" || "$restored" != "$TF_VAR_dynamodb_restore_table_name" ]]; then
+                echo "A database transition or maintenance window requires a dedicated workflow operation."
+                exit 1
+              fi
+              ;;
+            *) exit 1 ;;
+          esac
+          if [[ "$PRODUCTION_OPERATION" != deploy ]]; then
             echo "TF_VAR_allow_legacy_retirement=false" >> "$GITHUB_ENV"
             echo "TF_VAR_dynamodb_restore_table_name=" >> "$GITHUB_ENV"
-          elif [[ "$maintenance" != false || "$current" != "$TF_VAR_database_phase" || "$restored" != "$TF_VAR_dynamodb_restore_table_name" ]]; then
-            echo "A database transition or maintenance window requires a dedicated workflow operation."
-            exit 1
           fi
       - run: terraform -chdir=tf plan -input=false -lock-timeout=5m -out=release.tfplan
       - name: Verify deployment plan safety
         run: |
-          terraform -chdir=tf show -json release.tfplan | jq -e --argjson staging "$STAGE_DYNAMODB" '
+          terraform -chdir=tf show -json release.tfplan | jq -e --arg operation "$PRODUCTION_OPERATION" '
             . as $plan
             | ([.resource_changes[]? | select(.change.actions | index("delete"))] | length == 0)
-            and if $staging then
+            and if $operation != "deploy" then
               .output_changes.database_phase.after == "stage"
               and .output_changes.using_dynamodb.after == false
-              and .output_changes.maintenance_mode.after == false
+              and .output_changes.maintenance_mode.after == ($operation == "import-dynamodb")
               and ([.resource_changes[]? |
                 select(.type == "aws_apigatewayv2_integration" or .type == "aws_cloudwatch_event_target") |
                 select(.change.actions != ["no-op"])] | length == 0)
+              and ($operation == "stage-dynamodb" or
+                ([.resource_changes[]? | select(.mode == "managed" and .change.actions == ["create"])] | length == 0))
             else
               ([$plan.output_changes.database_phase, $plan.output_changes.maintenance_mode, $plan.output_changes.dynamodb_restore_table_name]
                 | all(.before == null or .before == .after))
@@ -186,15 +211,42 @@ jobs:
           invalidation_id="$(aws cloudfront create-invalidation --distribution-id "$distribution_id" \
             --paths /index.html / --query 'Invalidation.Id' --output text)"
           aws cloudfront wait invalidation-completed --distribution-id "$distribution_id" --id "$invalidation_id"
-      - name: Verify DynamoDB staging state
+      - name: Verify PostgreSQL routing and maintenance state
         if: github.event_name == 'workflow_dispatch'
         run: |
-          terraform -chdir=tf output -json | jq -e '
+          terraform -chdir=tf output -json | jq -e --arg operation "$PRODUCTION_OPERATION" '
             .database_phase.value == "stage"
-            and .maintenance_mode.value == false
+            and .maintenance_mode.value == ($operation == "import-dynamodb")
             and .using_dynamodb.value == false
             and (.dynamodb_table_name.value | length > 0)
           '
+      - name: Verify PostgreSQL API exited maintenance
+        if: github.event_name == 'workflow_dispatch' && inputs.operation == 'resume-postgres'
+        run: |
+          web_url="$(terraform -chdir=tf output -raw web_url)"
+          # A request without Origin or a session must be rejected by the auth
+          # route, rather than intercepted by maintenance mode.
+          for attempt in {1..12}; do
+            status="$(curl -sS --max-time 10 -X POST -o "$RUNNER_TEMP/resume-probe.json" \
+              -w '%{http_code}' "$web_url/api/auth/logout")" || status=000
+            if [[ "$status" == 403 ]] &&
+              jq -e '.error.code == "forbidden"' "$RUNNER_TEMP/resume-probe.json" >/dev/null; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "The production API did not exit maintenance."
+          exit 1
+      - name: Drain source writes and verify the import
+        if: github.event_name == 'workflow_dispatch' && inputs.operation == 'import-dynamodb'
+        run: bash scripts/import-dynamodb-workflow.sh
+      - name: Upload verification report
+        if: github.event_name == 'workflow_dispatch' && inputs.operation == 'import-dynamodb'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dynamodb-import-report
+          path: ${{ runner.temp }}/dynamodb-import-report.json
+          if-no-files-found: error
       - name: Smoke test the deployed site
         run: |
           curl --fail --silent --show-error --retry 5 --retry-all-errors \
