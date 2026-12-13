@@ -10,4 +10,6 @@ curl --fail --silent --show-error --retry 3 \
   https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem \
   --output apps/api/dist/rds-ca.pem
 cd apps/api/dist
-zip -FS -q -r ../../../artifacts/lambda.zip lambda.js migrateLambda.js cleanupLambda.js package.json rds-ca.pem drizzle
+zip -FS -q -r ../../../artifacts/lambda.zip lambda.js migrateLambda.js cleanupLambda.js importLambda.js package.json rds-ca.pem drizzle
+
+zip -FS -q ../../../artifacts/dynamodb-lambda.zip dynamoLambda.js dynamoCleanupLambda.js package.json

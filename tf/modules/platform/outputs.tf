@@ -3,5 +3,15 @@ output "api_health_url" { value = "https://${var.domain_name}/api/health" }
 output "media_bucket" { value = aws_s3_bucket.media.bucket }
 output "web_bucket" { value = aws_s3_bucket.web.bucket }
 output "cloudfront_distribution_id" { value = aws_cloudfront_distribution.web.id }
-output "migration_lambda_name" { value = aws_lambda_function.migrate.function_name }
+output "migration_lambda_name" { value = try(aws_lambda_function.migrate[0].function_name, "") }
 output "cognito_user_pool_id" { value = aws_cognito_user_pool.admin.id }
+
+output "using_dynamodb" { value = local.use_dynamo }
+output "dynamodb_table_name" { value = local.active_dynamo_name }
+
+output "import_lambda_name" { value = try(aws_lambda_function.import[0].function_name, null) }
+
+output "database_phase" { value = var.database_phase }
+output "maintenance_mode" { value = var.maintenance_mode }
+
+output "dynamodb_restore_table_name" { value = var.dynamodb_restore_table_name }

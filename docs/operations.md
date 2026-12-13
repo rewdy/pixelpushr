@@ -2,7 +2,7 @@
 
 ## Local browser-window walkthrough
 
-Install Bun 1.3+ and Docker, then follow the [local development commands](../README.md). Copy `apps/api/.env.example` to `apps/api/.env`, run the database migration and Floci bucket initialization, and start `bun run dev`. Open `http://127.0.0.1:5173` in a desktop browser. Register the first account (email confirmation is required with Cognito, but not local auth), then create the single organization. This first account becomes the owner. The timezone selector starts with the browser's zone; search by city, IANA identifier, or UTC offset and choose a result. The displayed **Current UTC offset** can change with daylight saving time, so use the zone identifier—not today's offset—when planning future schedules. The owner can change the zone later in **Workspace settings**; other administrators can view it but not edit it. The selected zone affects schedules only after **Create workspace** or **Save changes**.
+Install Bun 1.3+ and Docker, then follow the [local development commands](../README.md). Copy `apps/api/.env.example` to `apps/api/.env`, initialize the DynamoDB table and Floci bucket, and start `bun run dev`. Open `http://127.0.0.1:5173` in a desktop browser. Register the first account (email confirmation is required with Cognito, but not local auth), then create the single organization. This first account becomes the owner. The timezone selector starts with the browser's zone; search by city, IANA identifier, or UTC offset and choose a result. The displayed **Current UTC offset** can change with daylight saving time, so use the zone identifier—not today's offset—when planning future schedules. The owner can change the zone later in **Workspace settings**; other administrators can view it but not edit it. The selected zone affects schedules only after **Create workspace** or **Save changes**.
 
 To invite another administrator, open **People & access**, choose **Create invitation**, and enter their email address. The link appears as soon as the invitation is saved. Use **Copy link** before leaving or reloading the page. Choose **Send email** if you also want Pixelpushr to email the same link. **Email submitted** means the mail provider accepted the send request. If email could not be confirmed, the link is still available to share directly. In local development, check Mailpit at `http://127.0.0.1:8025` for submitted emails. The recipient must sign in with the invited email address and can redeem the link once within seven days. Recipients creating a new Cognito account must also complete the separate account email-confirmation step.
 
@@ -60,16 +60,11 @@ Pull requests and pushes to `main` run lint, type checking, production builds, L
 
 A passing push to `main` deploys through the GitHub `production` environment using the `pixelpushr-github-deploy` OIDC role. Its trust policy uses the repository's `environment:production` subject. Restrict the environment to `main`. Before applying a plan, the deploy job checks that the required session encryption secret has an active version. The deploy role needs `secretsmanager:DescribeSecret` on that secret. After applying the plan and running the migration Lambda, the job verifies API health before publishing the SPA. It checks the site and API again after invalidating the CloudFront HTML entry. The operator still needs to complete the browser walkthrough for the first deployment.
 
-### Manual deployment
-
-1. Run `bun install`, `bun run build`, and `bash scripts/package-lambda.sh` at the repository root. The script downloads the AWS RDS CA bundle and packages it in `artifacts/lambda.zip` with the API, migration, and cleanup handlers and the migration files.
-2. Authenticate to the target AWS account and confirm the state bucket, domain prerequisites, and initial owner mailbox. Run `bash scripts/check-production-prerequisites.sh` before applying the production plan.
-3. Run `terraform -chdir=tf init`, `terraform -chdir=tf validate`, and `terraform -chdir=tf plan -out=release.tfplan`. Review the plan, then run `terraform -chdir=tf apply release.tfplan` when you intend to provision resources.
-4. Apply database migrations before first use: `aws lambda invoke --region YOUR_REGION --function-name "$(terraform -chdir=tf output -raw migration_lambda_name)" /tmp/pixelpushr-migration-result.json`, then inspect that response and the migration Lambda logs for `{ "migrated": true }`. Re-run this migration function after every release that adds a migration.
-5. Confirm the API health endpoint returns HTTP 200 with `"status": "ok"`, then upload the built SPA: `aws s3 sync apps/web/dist "s3://$(terraform -chdir=tf output -raw web_bucket)" --delete`. `--delete` only removes stale build files from this exact web bucket; do not use it with the media bucket. Invalidate the CloudFront HTML entry (or wait for its 60-second cache TTL) before testing the new release. The `/assets/` build files are content-hashed.
-6. Check `$(terraform -chdir=tf output -raw api_health_url)` for HTTP 200. Open the web URL output, confirm the owner account, create the organization, invite an admin, and walk through the browser-window display test above.
-
-The Lambda handlers obtain the RDS-managed password from Secrets Manager at cold start. Startup fails clearly if required configuration is missing. `/api/health` returns HTTP 503 if PostgreSQL is unavailable. Request and dependency failures are logged as structured JSON in CloudWatch. API responses are not cached by CloudFront; media is cached for up to a day. The public player URL contains a random display token. Player access control and private media delivery are intentionally out of scope for this MVP; do not upload sensitive material.
+After GitHub Actions reports a successful deployment, open the production site
+and follow the browser-window walkthrough. The API returns HTTP 503 from
+`/api/health` when the serving database is unavailable. CloudWatch receives
+structured request and dependency errors. CloudFront disables API caching and
+caches media for up to a day.
 
 ### Administrator sessions
 
@@ -80,3 +75,129 @@ Before deploying the session change, provision a Secrets Manager secret named `p
 Use the configured `PUBLIC_WEB_URL` origin to access the console. The API checks this origin on write requests and sends the session credential in a host-only, HTTP-only cookie with SameSite=Lax and Secure on HTTPS. The CloudFront API behavior uses the all-viewer-except-host origin request policy, which forwards cookies and the Origin header. API caching is disabled and private responses also specify `Cache-Control: no-store`. The scheduled cleanup and the local `media:cleanup` command remove expired session rows. When verifying a deployed release, check sign-in, automatic renewal after the Cognito access credential expires, logout, and the original session deadline through the CloudFront origin.
 
 Cognito applies its authentication and confirmation quotas and the app client suppresses login user-existence errors. Once the workspace exists, the registration API requires an active invitation for the supplied address. These checks do not provide an application-level rate limit on login, registration or confirmation. The Cognito client permits self-sign-up for the app-owned registration flow, so direct provider calls are subject to Cognito's controls. Console access still requires a registered application user and current workspace membership.
+
+### DynamoDB session settings
+
+The DynamoDB auth routes use the existing session-encryption key and digest
+encryption context. Keep the same key when moving active sessions. A session's
+original expiration remains authoritative through refresh and import. In the
+DynamoDB deployment, enable TTL on the `ttl` attribute to collect expired rows.
+The API verifies expiration when it reads the session, so access expires even
+while an expired row is waiting for TTL cleanup. A conditional refresh lease
+prevents competing requests from publishing different provider credentials.
+
+### PostgreSQL to DynamoDB cutover
+
+The production phase is tracked in Terraform state. All production applies
+run through GitHub Actions. After merging the migration PR, use
+**CI and deploy → Run workflow → main → stage-dynamodb** to provision the
+staging resources. This operation keeps PostgreSQL serving and checks that
+the plan leaves the API and cleanup routes in place. Set the GitHub
+repository variable `PIXELPUSHR_DATABASE_PHASE` to `stage` after staging
+succeeds so routine deployments use the deployed phase.
+
+Routine deployments reject deletions, replacements and database phase changes.
+The subsequent freeze, import, switch, restore and retirement steps describe
+operator gates for follow-up GitHub workflow operations. Those operations
+must be implemented and reviewed before running those phases.
+
+| Phase      | API and cleanup target                                                              | PostgreSQL and VPC          |
+| ---------- | ----------------------------------------------------------------------------------- | --------------------------- |
+| `postgres` | PostgreSQL                                                                          | Serving                     |
+| `stage`    | PostgreSQL. The DynamoDB API is read-only and a private import Lambda is available. | Serving or frozen           |
+| `dynamodb` | DynamoDB. Keep maintenance on through read-only checks.                             | Retained with writes frozen |
+| `retired`  | DynamoDB                                                                            | Absent                      |
+
+Build the legacy and DynamoDB artifacts with `bash scripts/package-lambda.sh`.
+A fresh installation can provision the `retired` topology with
+`allow_legacy_retirement=true` after reviewing the plan and checking that it
+has no source resources. For an existing installation, follow this order.
+
+1. Record the deployed Terraform state and database inventory, source version,
+   30-day billing baseline and expected maintenance window. Verify backups and
+   dependency ownership. Build the same release for the source and target.
+2. Run the `stage-dynamodb` workflow to add the staging resources. Confirm the plan leaves the serving stack in place
+   and the target uses the original session key, Cognito pool, domain and media
+   bucket. Rehearse the import against a disposable target first.
+3. Use the reviewed maintenance operation to apply the `stage` plan with `maintenance_mode=true`. Verify a player
+   manifest still returns successfully and admin writes and heartbeats return
+   503 with Retry-After. Wait for deployment propagation and in-flight requests,
+   including the legacy cleanup job's execution timeout, to drain. Never run
+   a schema migration or allow out-of-band SQL writes during the freeze.
+4. Use the reviewed import operation to invoke the function from the `import_lambda_name` output with payload
+   `{"sourceWritesDrained":true}`. Use a read timeout long enough for its
+   configured runtime and check both Lambda invocation status and the JSON
+   response. Record the snapshot digest and per-collection counts. Repeat with
+   the same frozen source if an invocation is interrupted. If the source has
+   changed, use a fresh target for the next rehearsal or cutover attempt.
+5. Keep maintenance on and switch to `dynamodb`. Verify the public route and
+   compare manifests using the same effective time. Preserve the source backup.
+   If the checks fail or the window expires, switch to `stage` with maintenance
+   still on, verify the source manifest, then lift maintenance on the source.
+6. Enable DynamoDB writes only after the read-only checks pass. Test owner
+   login, invitations, upload, replacement, playback and heartbeat using the
+   existing domain. Confirm there is one scheduled cleanup target. Set
+   `PIXELPUSHR_DATABASE_PHASE` to match the applied phase before routine
+   deployments resume.
+7. After DynamoDB accepts writes, roll back to a DynamoDB-compatible application
+   artifact with the current table. For table recovery, restore to a new table,
+   verify its keys, table permissions, TTL, deletion protection and point-in-time
+   recovery, then configure `dynamodb_restore_table_name` through the operator
+   deployment path. Set `PIXELPUSHR_DYNAMODB_RESTORE_TABLE_NAME` to the active
+   override once verified. Record the recovery point and any writes after it
+   before opening the restored table for writes.
+8. After the recovery window and explicit retirement approval, verify the final
+   RDS snapshot and dependency list. Use a separate reviewed `dynamodb` plan
+   with `allow_legacy_retirement=true` to disable RDS deletion protection, then
+   review the `retired` plan for legacy-only deletion. Test the serving app and
+   verify charges for RDS compute, NAT and its IPv4 allocation stop after billing
+   settles. Track retained snapshots separately.
+
+#### Local DynamoDB capacity estimates
+
+With DynamoDB Local, run `bun scripts/measure-player-dynamodb.ts`. In one
+20-request sample per case, a display used 7 read units for a 1-item playlist,
+32 for 25 distinct assets, and 536 for 500 distinct assets. All fixtures included
+500 unrelated assets and playlist items. The respective local p95 manifest
+latencies were 9, 39, and 155 ms. A heartbeat used 3 read units and 1 write unit.
+
+At 15-second polling and 30-second heartbeats, the estimated 30-day DynamoDB
+request charges for one continuously active display are roughly **$0.24, $0.78,
+and $11.66** for those cases in US East (N. Virginia). This calculation uses
+$0.125 per million reads and $0.625 per million writes. Storage, point-in-time
+recovery, admin edits, API Gateway, Lambda, logging, S3, CloudFront, and migration
+overlap are separate charges. The measurements use local fixtures and do not
+represent the live playlist or a production latency measurement.
+[AWS standard DynamoDB pricing](https://aws.amazon.com/dynamodb/pricing/)
+
+Compare these projections with average and peak live playlist sizes and billed
+request units. Include retained RDS snapshot GB-months and any overlap days at
+the existing RDS/NAT/IPv4 daily rate. Record the current line items before
+retirement and the same set after the next full billing interval.
+
+#### Current production inventory and staging plan
+
+The 2026-12-11 read-only inventory found one Single-AZ PostgreSQL
+`db.t4g.micro` with 20 GB of gp2 storage, one NAT gateway and one public IPv4
+allocation in US East (N. Virginia). All three PostgreSQL-era Lambda functions
+are VPC-attached. The production `stage` Terraform plan proposed no deletion or
+replacement. The existing RDS, NAT, IP, network and shared serving resources
+were retained. The legacy Lambda packages update in place.
+
+| Retirable usage              | Public on-demand rate | Estimated 30-day cost |
+| ---------------------------- | --------------------- | --------------------- |
+| PostgreSQL instance          | $0.016/hour           | $11.52                |
+| 20 GB gp2 storage            | $0.115/GB-month       | $2.30                 |
+| NAT gateway                  | $0.045/hour           | $32.40                |
+| One public IPv4 address      | $0.005/hour           | $3.60                 |
+| **Estimated fixed subtotal** |                       | **$49.82**            |
+
+These rates came from the AWS Price List API. At those rates, keeping the source
+for a seven-day recovery window adds about $11.62 of legacy fixed cost.
+NAT processing is an additional $0.045/GB. Snapshot storage, other usage, and
+account discounts are outside the subtotal. The `Project` billing tag is
+inactive, so the subtotal is a list-price estimate from the live inventory.
+A project-attributed invoice baseline and the cutover acceptance window
+remain open.
+[AWS RDS for PostgreSQL pricing](https://aws.amazon.com/rds/postgresql/pricing/) ·
+[Amazon VPC pricing](https://aws.amazon.com/vpc/pricing/)

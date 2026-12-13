@@ -2,26 +2,20 @@ import type {
   CreateInvitationResponse,
   SendInvitationEmailResponse,
 } from "@pixelpushr/contracts/invitations";
-import { and, eq, gt, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { setCookie } from "hono/cookie";
 import { z } from "zod";
 import type { Database } from "../db/client";
-import { firstRow } from "../db/rows";
-import { invitations, memberships, organizations, users } from "../db/schema";
+import type { IdentityRepository } from "../dynamo/identity";
 import { ApiError } from "../http/errors";
 import { parseJsonBody } from "../http/validation";
 import type { MediaStorage } from "../media/storage";
-import {
-  getAdmin,
-  getOwner,
-  requireMembership,
-  sessionCredential,
-} from "./guard";
+import type { createDynamoSessions } from "./dynamoSessions";
+import { getAdmin, getOwner, sessionCredential } from "./guard";
 import { type InvitationMailer, submitInvitationEmail } from "./mailer";
 import type { AuthProvider } from "./provider";
 import { sessionLifetimeSeconds } from "./sessionStorage";
-import { createSessions, sessionCookieName } from "./sessions";
+import { sessionCookieName } from "./sessions";
 
 export type AppDependencies = {
   db: Database["db"];
@@ -33,6 +27,7 @@ export type AppDependencies = {
   storage?: MediaStorage;
   maxImageBytes?: number;
   maxVideoBytes?: number;
+  maintenance?: boolean;
 };
 
 const registerSchema = z.object({
@@ -58,15 +53,20 @@ const hashToken = async (token: string) =>
 export const registerAuthRoutes = (
   app: Hono,
   {
-    db,
     auth,
     mailer,
     publicWebUrl,
     initialOwnerEmail,
-    sessionEncryptionKey,
-  }: AppDependencies,
+    repository: accounts,
+    sessions,
+  }: Pick<
+    AppDependencies,
+    "auth" | "mailer" | "publicWebUrl" | "initialOwnerEmail"
+  > & {
+    repository: IdentityRepository;
+    sessions: ReturnType<typeof createDynamoSessions>;
+  },
 ) => {
-  const sessions = createSessions(db, auth, sessionEncryptionKey);
   const origin = new URL(publicWebUrl).origin;
   const cookieOptions = {
     httpOnly: true,
@@ -97,27 +97,37 @@ export const registerAuthRoutes = (
   });
   app.use("/admin/*", async (context, next) => {
     const { user } = await sessions.resolve(sessionCredential(context));
-    context.set("admin", await requireMembership(db, user));
+    const workspace = await accounts.workspace();
+    const membership =
+      workspace && (await accounts.membership(workspace.id, user.id));
+    if (!membership)
+      throw new ApiError(
+        403,
+        "membership_required",
+        "This account is not an administrator. Accept an invitation to continue.",
+      );
+    context.set("admin", {
+      user: { ...user, createdAt: new Date(user.createdAt) },
+      membership: { ...membership, createdAt: new Date(membership.createdAt) },
+    });
     await next();
   });
 
   app.get("/setup/status", async (context) => {
-    const existing = await db.query.organizations.findFirst();
+    const existing = await accounts.workspace();
     return context.json({ setupRequired: !existing });
   });
 
   app.post("/auth/register", async (context) => {
     const body = await parseJsonBody(context, registerSchema);
-    const organization = await db.query.organizations.findFirst();
+    const organization = await accounts.workspace();
     if (organization) {
-      const invitation = await db.query.invitations.findFirst({
-        where: and(
-          eq(invitations.organizationId, organization.id),
-          eq(invitations.email, body.email),
-          eq(invitations.status, "pending"),
-        ),
-      });
-      if (!invitation || invitation.expiresAt <= new Date())
+      const invitation = await accounts.pendingInvitation(
+        organization.id,
+        body.email,
+        new Date(),
+      );
+      if (!invitation)
         throw new ApiError(
           403,
           "forbidden",
@@ -125,10 +135,7 @@ export const registerAuthRoutes = (
         );
     }
     const result = await auth.signUp(body.email, body.password);
-    await db
-      .insert(users)
-      .values({ subject: result.subject, email: body.email })
-      .onConflictDoNothing({ target: users.subject });
+    await accounts.createUser({ subject: result.subject, email: body.email });
     return context.json(
       { confirmationRequired: result.confirmationRequired },
       201,
@@ -182,45 +189,29 @@ export const registerAuthRoutes = (
         },
       ]);
     }
-    const created = await db.transaction(async (transaction) => {
-      await transaction.execute(sql`select pg_advisory_xact_lock(73250113)`);
-      const existing = await transaction
-        .select({ id: organizations.id })
-        .from(organizations)
-        .limit(1);
-      if (existing.length)
+    if (
+      initialOwnerEmail &&
+      identity.email.toLowerCase() !== initialOwnerEmail
+    ) {
+      if (await accounts.workspace())
         throw new ApiError(
           409,
           "conflict",
           "Organization setup is already complete",
         );
-      if (
-        initialOwnerEmail &&
-        identity.email.toLowerCase() !== initialOwnerEmail
-      )
-        throw new ApiError(
-          403,
-          "forbidden",
-          "Workspace setup requires the designated owner's verified email",
-        );
-      const organization = firstRow(
-        await transaction.insert(organizations).values(body).returning(),
+      throw new ApiError(
+        403,
+        "forbidden",
+        "Workspace setup requires the designated owner's verified email",
       );
-      await transaction.insert(memberships).values({
-        organizationId: organization.id,
-        userId: identity.user.id,
-        role: "owner",
-      });
-      return organization;
-    });
+    }
+    const created = await accounts.bootstrap(body, identity.user.id);
     return context.json({ organization: created }, 201);
   });
 
   app.get("/admin/me", async (context) => {
     const { user, membership } = getAdmin(context);
-    const organization = await db.query.organizations.findFirst({
-      where: eq(organizations.id, membership.organizationId),
-    });
+    const organization = await accounts.workspace();
     return context.json({
       user: { id: user.id, email: user.email, name: user.name },
       membership,
@@ -230,18 +221,23 @@ export const registerAuthRoutes = (
 
   app.get("/admin/members", async (context) => {
     const { membership } = getAdmin(context);
-    const rows = await db
-      .select({
-        id: users.id,
-        email: users.email,
-        name: users.name,
-        role: memberships.role,
-        joinedAt: memberships.createdAt,
-      })
-      .from(memberships)
-      .innerJoin(users, eq(memberships.userId, users.id))
-      .where(eq(memberships.organizationId, membership.organizationId));
-    return context.json({ members: rows });
+    const rows = await Promise.all(
+      (await accounts.members(membership.organizationId)).map(
+        async (member) => {
+          const user = await accounts.userById(member.userId);
+          return (
+            user && {
+              id: user.id,
+              email: user.email,
+              name: user.name,
+              role: member.role,
+              joinedAt: member.createdAt,
+            }
+          );
+        },
+      ),
+    );
+    return context.json({ members: rows.filter((row) => row !== undefined) });
   });
 
   app.patch("/admin/organization", async (context) => {
@@ -257,12 +253,9 @@ export const registerAuthRoutes = (
         },
       ]);
     }
-    const organization = firstRow(
-      await db
-        .update(organizations)
-        .set(body)
-        .where(eq(organizations.id, membership.organizationId))
-        .returning(),
+    const organization = await accounts.updateWorkspace(
+      membership.organizationId,
+      body,
     );
     return context.json({ organization });
   });
@@ -272,14 +265,13 @@ export const registerAuthRoutes = (
 
   app.get("/admin/invitations", async (context) => {
     const membership = getOwner(context);
-    const records = await db.query.invitations.findMany({
-      where: eq(invitations.organizationId, membership.organizationId),
-    });
+    const records = await accounts.invitations(membership.organizationId);
     return context.json({
       invitations: records.map(({ tokenHash: _tokenHash, ...invitation }) => ({
         ...invitation,
         status:
-          invitation.status === "pending" && invitation.expiresAt <= new Date()
+          invitation.status === "pending" &&
+          invitation.expiresAt <= new Date().toISOString()
             ? "expired"
             : invitation.status,
       })),
@@ -289,51 +281,15 @@ export const registerAuthRoutes = (
   app.post("/admin/invitations", async (context) => {
     const membership = getOwner(context);
     const { email } = await parseJsonBody(context, inviteSchema);
-    const existingUser = await db.query.users.findFirst({
-      where: eq(users.email, email),
-    });
-    const existingMembership = existingUser
-      ? await db.query.memberships.findFirst({
-          where: and(
-            eq(memberships.organizationId, membership.organizationId),
-            eq(memberships.userId, existingUser.id),
-          ),
-        })
-      : undefined;
-    if (existingMembership)
-      throw new ApiError(
-        409,
-        "conflict",
-        "This user is already an administrator",
-      );
-    const pending = await db.query.invitations.findFirst({
-      where: and(
-        eq(invitations.organizationId, membership.organizationId),
-        eq(invitations.email, email),
-        eq(invitations.status, "pending"),
-        gt(invitations.expiresAt, new Date()),
-      ),
-    });
-    if (pending)
-      throw new ApiError(
-        409,
-        "conflict",
-        "A pending invitation already exists for this email",
-      );
     const token = Buffer.from(
       crypto.getRandomValues(new Uint8Array(32)),
     ).toString("base64url");
-    const record = firstRow(
-      await db
-        .insert(invitations)
-        .values({
-          organizationId: membership.organizationId,
-          email,
-          tokenHash: await hashToken(token),
-          expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
-        })
-        .returning(),
-    );
+    const record = await accounts.createInvitation({
+      organizationId: membership.organizationId,
+      email,
+      tokenHash: await hashToken(token),
+      expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+    });
     context.header("Cache-Control", "no-store");
     return context.json(
       {
@@ -341,7 +297,7 @@ export const registerAuthRoutes = (
           id: record.id,
           email: record.email,
           status: record.status,
-          expiresAt: record.expiresAt.toISOString(),
+          expiresAt: record.expiresAt,
         },
         url: invitationUrl(token),
       } satisfies CreateInvitationResponse,
@@ -354,17 +310,10 @@ export const registerAuthRoutes = (
     const id = z.uuid().safeParse(context.req.param("id"));
     if (!id.success)
       throw new ApiError(400, "invalid_request", "Invalid invitation ID");
-    const [revoked] = await db
-      .delete(invitations)
-      .where(
-        and(
-          eq(invitations.id, id.data),
-          eq(invitations.organizationId, membership.organizationId),
-          eq(invitations.status, "pending"),
-          gt(invitations.expiresAt, sql`now()`),
-        ),
-      )
-      .returning({ id: invitations.id });
+    const revoked = await accounts.revokeInvitation(
+      membership.organizationId,
+      id.data,
+    );
     if (!revoked)
       throw new ApiError(404, "not_found", "Pending invitation not found");
     return context.json({ revoked: true });
@@ -373,15 +322,13 @@ export const registerAuthRoutes = (
   app.post("/admin/invitations/email", async (context) => {
     const membership = getOwner(context);
     const { token } = await parseJsonBody(context, acceptSchema);
-    const invitation = await db.query.invitations.findFirst({
-      where: and(
-        eq(invitations.organizationId, membership.organizationId),
-        eq(invitations.tokenHash, await hashToken(token)),
-      ),
-    });
-    if (!invitation)
+    const invitation = await accounts.invitationByToken(await hashToken(token));
+    if (invitation?.organizationId !== membership.organizationId)
       throw new ApiError(404, "not_found", "Invitation not found");
-    if (invitation.status === "expired" || invitation.expiresAt <= new Date())
+    if (
+      invitation.status === "expired" ||
+      invitation.expiresAt <= new Date().toISOString()
+    )
       throw new ApiError(410, "conflict", "Invitation has expired");
     if (invitation.status === "accepted")
       throw new ApiError(
@@ -401,43 +348,11 @@ export const registerAuthRoutes = (
     const identity = await sessions.resolve(sessionCredential(context), true);
     const { token } = await parseJsonBody(context, acceptSchema);
     const tokenHash = await hashToken(token);
-    const result = await db.transaction(async (transaction) => {
-      await transaction.execute(
-        sql`select id from invitations where token_hash = ${tokenHash} for update`,
-      );
-      const invitation = await transaction.query.invitations.findFirst({
-        where: eq(invitations.tokenHash, tokenHash),
-      });
-      if (!invitation) return "not_found" as const;
-      if (invitation.status !== "pending") return invitation.status;
-      if (invitation.expiresAt <= new Date()) {
-        await transaction
-          .update(invitations)
-          .set({ status: "expired" })
-          .where(eq(invitations.id, invitation.id));
-        return "expired" as const;
-      }
-      const { user } = identity;
-      if (!identity.email || identity.email.toLowerCase() !== invitation.email)
-        return "wrong_account" as const;
-      const existing = await transaction.query.memberships.findFirst({
-        where: and(
-          eq(memberships.organizationId, invitation.organizationId),
-          eq(memberships.userId, user.id),
-        ),
-      });
-      if (existing) return "already_member" as const;
-      await transaction.insert(memberships).values({
-        organizationId: invitation.organizationId,
-        userId: user.id,
-        role: "admin",
-      });
-      await transaction
-        .update(invitations)
-        .set({ status: "accepted", acceptedAt: new Date() })
-        .where(eq(invitations.id, invitation.id));
-      return "accepted_now" as const;
-    });
+    const result = await accounts.acceptInvitation(
+      tokenHash,
+      identity.user.id,
+      identity.email,
+    );
     if (result === "not_found")
       throw new ApiError(404, "not_found", "Invitation not found");
     if (result === "expired")

@@ -7,6 +7,7 @@ import { cleanupMedia } from "./media/cleanup";
 
 /** Scheduled media garbage collection after the manifest handoff period. */
 export const handler = async () => {
+  if (process.env.MAINTENANCE_MODE === "on") return { skipped: true };
   const databaseUrl = await databaseUrlFromEnvironment(process.env);
   const runtime = createRuntime(
     readConfig({

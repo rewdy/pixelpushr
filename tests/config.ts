@@ -7,3 +7,6 @@ export const testS3Endpoint =
   process.env.TEST_S3_ENDPOINT ?? "http://127.0.0.1:4566";
 
 export const browserTestApiPort = 43722;
+
+export const testDynamoEndpoint =
+  process.env.TEST_DYNAMODB_ENDPOINT ?? "http://127.0.0.1:8000";
