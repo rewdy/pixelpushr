@@ -88,78 +88,30 @@ prevents competing requests from publishing different provider credentials.
 
 ### PostgreSQL to DynamoDB cutover
 
-The production phase is tracked in Terraform state. All production applies
-run through GitHub Actions. After merging the migration PR, use
-**CI and deploy → Run workflow → main → stage-dynamodb** to provision the
-staging resources. This operation keeps PostgreSQL serving and checks that
-the plan leaves the API and cleanup routes in place. Set the GitHub
-repository variable `PIXELPUSHR_DATABASE_PHASE` to `stage` after staging
-succeeds so routine deployments use the deployed phase.
+Production infrastructure changes go through reviewed Terraform code and the
+normal GitHub Actions deploy. The desired production database phase is set
+in [production.auto.tfvars](../tf/production.auto.tfvars).
 
-Routine deployments reject deletions, replacements and database phase changes.
-The `import-dynamodb` operation enters maintenance, waits out the legacy
-API and cleanup invocation timeouts, and verifies the import. Both databases
-stay read-only afterward, with player traffic on PostgreSQL. Use
-`resume-postgres` to abort or end the maintenance window. Run these operations
-from `main` only, during a scheduled maintenance window. Traffic switching,
-write enablement and rollback are separate GitHub workflow operations.
-Restore and retirement require follow-up workflow operations.
+The existing installation was imported and switched to DynamoDB on
+2026-12-13. PostgreSQL was frozen before import and remained frozen after
+DynamoDB began accepting writes. The import reconciled saved records and the
+live public display manifest matched the source. Follow the DynamoDB recovery
+procedure below if the current release needs to be rolled back.
 
-| Phase      | API and cleanup target                                                              | PostgreSQL and VPC          |
-| ---------- | ----------------------------------------------------------------------------------- | --------------------------- |
-| `postgres` | PostgreSQL                                                                          | Serving                     |
-| `stage`    | PostgreSQL. The DynamoDB API is read-only and a private import Lambda is available. | Serving or frozen           |
-| `dynamodb` | DynamoDB. Keep maintenance on through read-only checks.                             | Retained with writes frozen |
-| `retired`  | DynamoDB                                                                            | Absent                      |
+The retirement deployment uses the existing GitHub production job. It verifies
+that DynamoDB serves API traffic and cleanup and that no unrelated interface
+uses the dedicated VPC. It creates and verifies a tagged, encrypted final RDS
+snapshot before disabling deletion protection. The saved retirement plan can
+delete only the known legacy resources. The workflow verifies that PostgreSQL,
+NAT, its public IPv4 allocation, and the dedicated VPC are gone. The encrypted
+snapshot is retained for recovery and incurs storage charges.
 
-Build the legacy and DynamoDB artifacts with `bash scripts/package-lambda.sh`.
-A fresh installation can provision the `retired` topology with
-`allow_legacy_retirement=true` after reviewing the plan and checking that it
-has no source resources. For an existing installation, follow this order.
-
-1. Record the deployed Terraform state and database inventory, source version,
-   30-day billing baseline and expected maintenance window. Verify backups and
-   dependency ownership. Build the same release for the source and target.
-2. Run the `stage-dynamodb` workflow to add the staging resources. Confirm the plan leaves the serving stack in place
-   and the target uses the original session key, Cognito pool, domain and media
-   bucket. Rehearse the import against a disposable target first.
-3. Run `import-dynamodb`. The workflow verifies that the production write
-   guard is returning HTTP 503 and waits for in-flight API and cleanup
-   invocations to drain before importing. Player manifests remain available.
-   Avoid out-of-band PostgreSQL writes while maintenance is active.
-4. Review the workflow summary and download the `dynamodb-import-report`
-   artifact. The report contains the source digest, per-collection counts and
-   the number of display manifests compared at a common time. If the import
-   fails, PostgreSQL remains frozen. Retry against the same frozen source or
-   run `resume-postgres` to restore normal operation. If the source changes
-   after an import attempt, use a fresh target for the next attempt.
-5. Run `switch-to-dynamodb`. It requires a verified import and keeps both
-   databases in maintenance while routing the API and cleanup to DynamoDB.
-   The workflow compares the public manifests to the frozen source at the
-   server timestamps returned by the live player endpoint.
-6. Once the read-only check succeeds, run `enable-dynamodb-writes`. It repeats
-   the public manifest checks before enabling writes and scheduled cleanup.
-   Test owner login, invitations, upload, replacement, playback and heartbeat.
-   Set `PIXELPUSHR_DATABASE_PHASE` to `dynamodb` after verification so routine
-   deployments use the deployed phase. If the read-only checks fail or the
-   window expires before enabling writes, run `rollback-to-postgres` and then
-   `resume-postgres`. Resuming PostgreSQL invalidates the import verification.
-   The enablement workflow records DynamoDB write authority before applying
-   the change. If that apply is interrupted, retry enablement after reviewing
-   the failure. PostgreSQL stays frozen once this record exists.
-7. After DynamoDB accepts writes, roll back to a DynamoDB-compatible application
-   artifact with the current table. For table recovery, restore to a new table,
-   verify its keys, table permissions, TTL, deletion protection and point-in-time
-   recovery, then configure `dynamodb_restore_table_name` through the operator
-   deployment path. Set `PIXELPUSHR_DYNAMODB_RESTORE_TABLE_NAME` to the active
-   override once verified. Record the recovery point and any writes after it
-   before opening the restored table for writes.
-8. After the recovery window and explicit retirement approval, verify the final
-   RDS snapshot and dependency list. Use a separate reviewed `dynamodb` plan
-   with `allow_legacy_retirement=true` to disable RDS deletion protection, then
-   review the `retired` plan for legacy-only deletion. Test the serving app and
-   verify charges for RDS compute, NAT and its IPv4 allocation stop after billing
-   settles. Track retained snapshots separately.
+For an application rollback, deploy a DynamoDB-compatible release against the
+active table. For table recovery, restore to a new DynamoDB table, verify its
+keys, access policy, TTL, deletion protection and point-in-time recovery, then
+configure `dynamodb_restore_table_name` for the production deployment. Record
+the recovery point and any later writes before opening the restored table for
+writes.
 
 #### Local DynamoDB capacity estimates
 

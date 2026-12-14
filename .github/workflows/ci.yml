@@ -2,19 +2,6 @@ name: CI and deploy
 
 on:
   pull_request:
-  workflow_dispatch:
-    inputs:
-      operation:
-        description: Production operation
-        required: true
-        type: choice
-        options:
-          - stage-dynamodb
-          - import-dynamodb
-          - resume-postgres
-          - switch-to-dynamodb
-          - enable-dynamodb-writes
-          - rollback-to-postgres
   push:
     branches: [main]
 
@@ -48,15 +35,10 @@ jobs:
           terraform -chdir=tf validate
           terraform -chdir=tf test -filter=tests/dynamodb.tftest.hcl
       - run: bunx playwright install --with-deps chromium
-        if: inputs.operation != 'resume-postgres' && inputs.operation != 'rollback-to-postgres'
       - run: docker compose up -d --wait
-        if: inputs.operation != 'resume-postgres' && inputs.operation != 'rollback-to-postgres'
       - run: bun run --filter '@pixelpushr/api' storage:init
-        if: inputs.operation != 'resume-postgres' && inputs.operation != 'rollback-to-postgres'
       - run: bun run test:integration
-        if: inputs.operation != 'resume-postgres' && inputs.operation != 'rollback-to-postgres'
       - run: bun run test:browser --workers=1
-        if: inputs.operation != 'resume-postgres' && inputs.operation != 'rollback-to-postgres'
       - uses: actions/upload-artifact@v4
         with:
           name: release
@@ -74,9 +56,7 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository
     needs: verify
     env:
-      TF_VAR_database_phase: ${{ vars.PIXELPUSHR_DATABASE_PHASE || 'postgres' }}
       TF_VAR_dynamodb_restore_table_name: ${{ vars.PIXELPUSHR_DYNAMODB_RESTORE_TABLE_NAME }}
-      TF_VAR_allow_legacy_retirement: ${{ vars.PIXELPUSHR_DATABASE_PHASE == 'retired' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -100,19 +80,12 @@ jobs:
 
   deploy:
     name: Deploy production
-    if: >-
-      github.ref == 'refs/heads/main' &&
-      (github.event_name == 'push' ||
-      github.event_name == 'workflow_dispatch')
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: verify
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     env:
-      PRODUCTION_OPERATION: ${{ github.event_name == 'workflow_dispatch' && inputs.operation || 'deploy' }}
-      TF_VAR_database_phase: ${{ (inputs.operation == 'switch-to-dynamodb' || inputs.operation == 'enable-dynamodb-writes') && 'dynamodb' || github.event_name == 'workflow_dispatch' && 'stage' || vars.PIXELPUSHR_DATABASE_PHASE || 'postgres' }}
-      TF_VAR_maintenance_mode: ${{ inputs.operation == 'import-dynamodb' || inputs.operation == 'switch-to-dynamodb' || inputs.operation == 'rollback-to-postgres' }}
       TF_VAR_dynamodb_restore_table_name: ${{ vars.PIXELPUSHR_DYNAMODB_RESTORE_TABLE_NAME }}
-      TF_VAR_allow_legacy_retirement: ${{ vars.PIXELPUSHR_DATABASE_PHASE == 'retired' }}
     environment: production
     concurrency:
       group: pixelpushr-production
@@ -136,136 +109,49 @@ jobs:
       - name: Check production prerequisites
         run: bash scripts/check-production-prerequisites.sh
       - run: terraform -chdir=tf init -input=false -lockfile=readonly
-      - name: Protect database cutover state
+      - name: Check the deployed database phase
         run: |
           deployed="$(terraform -chdir=tf output -json)"
           current="$(jq -r '.database_phase.value // "postgres"' <<< "$deployed")"
+          desired="$(terraform -chdir=tf console -no-color <<< 'var.database_phase' | jq -er .)"
           maintenance="$(jq -r '.maintenance_mode.value // false' <<< "$deployed")"
           restored="$(jq -r '.dynamodb_restore_table_name.value // ""' <<< "$deployed")"
-          case "$PRODUCTION_OPERATION" in
-            stage-dynamodb)
-              if [[ "$maintenance" != false || -n "$restored" || ( "$current" != postgres && "$current" != stage ) ]]; then
-                echo "Staging requires a serving PostgreSQL deployment outside maintenance."
-                exit 1
-              fi
-              ;;
-            import-dynamodb|resume-postgres)
-              if [[ "$current" != stage || -n "$restored" ]] ||
-                ! jq -e '.using_dynamodb.value == false and (.import_lambda_name.value | type == "string")' <<< "$deployed" >/dev/null; then
-                echo "This operation requires the staging phase with PostgreSQL serving."
-                exit 1
-              fi
-              ;;
-            switch-to-dynamodb)
-              [[ "$current" == stage && "$maintenance" == true && -z "$restored" ]]
-              ;;
-            enable-dynamodb-writes)
-              [[ "$current" == dynamodb && "$maintenance" == true && -z "$restored" ]]
-              ;;
-            rollback-to-postgres)
-              # Also permits recovery from an incomplete apply that left stage in state.
-              [[ ( "$current" == dynamodb || "$current" == stage ) && "$maintenance" == true && -z "$restored" ]]
-              ;;
-            deploy)
-              if [[ "$maintenance" != false || "$current" != "$TF_VAR_database_phase" || "$restored" != "$TF_VAR_dynamodb_restore_table_name" ]]; then
-                echo "A database transition or maintenance window requires a dedicated workflow operation."
-                exit 1
-              fi
-              ;;
-            *) exit 1 ;;
-          esac
-          if [[ "$PRODUCTION_OPERATION" != deploy ]]; then
-            echo "TF_VAR_allow_legacy_retirement=false" >> "$GITHUB_ENV"
-            echo "TF_VAR_dynamodb_restore_table_name=" >> "$GITHUB_ENV"
+          if [[ "$maintenance" != false || "$restored" != "$TF_VAR_dynamodb_restore_table_name" ]]; then
+            echo "Deployment requires the active table configuration and maintenance to be off."
+            exit 1
           fi
-      - name: Check the DynamoDB write authorization record
-        if: >-
-          inputs.operation == 'import-dynamodb' || inputs.operation == 'switch-to-dynamodb' ||
-          inputs.operation == 'enable-dynamodb-writes' || inputs.operation == 'rollback-to-postgres' ||
-          inputs.operation == 'resume-postgres'
-        run: |
-          table="$(terraform -chdir=tf output -raw dynamodb_table_name)"
-          record="$(aws dynamodb get-item --consistent-read --table-name "$table" \
-            --key '{"pk":{"S":"MIGRATION"},"sk":{"S":"WRITES_AUTHORIZED"}}')"
-          if jq -e 'has("Item")' <<< "$record" >/dev/null; then
-            if [[ "$PRODUCTION_OPERATION" != enable-dynamodb-writes ]]; then
-              echo "DynamoDB writes have been authorized. PostgreSQL must remain frozen."
-              exit 1
-            fi
-            echo "DYNAMODB_WRITES_AUTHORIZED=true" >> "$GITHUB_ENV"
+          if [[ "$current" == dynamodb && "$desired" == retired && -z "$restored" ]]; then
+            echo "RETIRE_LEGACY=true" >> "$GITHUB_ENV"
+          elif [[ "$current" != "$desired" ]]; then
+            echo "Unexpected production database phase transition."
+            exit 1
           fi
-      - name: Confirm a verified import exists
-        if: inputs.operation == 'switch-to-dynamodb' || inputs.operation == 'enable-dynamodb-writes'
-        run: |
-          table="$(terraform -chdir=tf output -raw dynamodb_table_name)"
-          aws dynamodb get-item --consistent-read --table-name "$table" \
-            --key '{"pk":{"S":"MIGRATION"},"sk":{"S":"VERIFIED"}}' |
-            jq -e '(.Item.fingerprint.S | test("^[0-9a-f]{64}$")) and
-              (.Item.manifestsVerified.N | tonumber) == (.Item.collections.M.displays.N | tonumber)' >/dev/null
-      - name: Recheck public player routing before enabling writes
-        if: inputs.operation == 'enable-dynamodb-writes'
-        run: |
-          if [[ "${DYNAMODB_WRITES_AUTHORIZED:-false}" == true ]]; then
-            bash scripts/check-database-routing.sh dynamodb
-          else
-            bash scripts/verify-dynamodb-cutover.sh
-          fi
+      - name: Verify the final backup and prepare legacy retirement
+        if: env.RETIRE_LEGACY == 'true'
+        run: bash scripts/prepare-legacy-retirement.sh
       - run: terraform -chdir=tf plan -input=false -lock-timeout=5m -out=release.tfplan
       - name: Verify deployment plan safety
         run: |
-          terraform -chdir=tf show -json release.tfplan | jq -e --arg operation "$PRODUCTION_OPERATION" --arg phase "$TF_VAR_database_phase" \
-            --argjson maintenance "$TF_VAR_maintenance_mode" '
-            . as $plan
-            | ([.resource_changes[]? | select(.change.actions | index("delete"))] | length == 0)
-            and if $operation != "deploy" then
-              .output_changes.database_phase.after == $phase
-              and .output_changes.using_dynamodb.after == ($phase == "dynamodb")
-              and .output_changes.maintenance_mode.after == $maintenance
-              and ($operation == "switch-to-dynamodb" or $operation == "rollback-to-postgres" or
-                ([.resource_changes[]? |
-                select(.type == "aws_apigatewayv2_integration" or .type == "aws_cloudwatch_event_target") |
-                select(.change.actions != ["no-op"])] | length == 0))
-              and ($operation == "stage-dynamodb" or
-                ([.resource_changes[]? | select(.mode == "managed" and .change.actions == ["create"])] | length == 0))
-            else
-              ([$plan.output_changes.database_phase, $plan.output_changes.maintenance_mode, $plan.output_changes.dynamodb_restore_table_name]
+          if [[ "${RETIRE_LEGACY:-false}" == true ]]; then
+            terraform -chdir=tf show -json release.tfplan |
+              jq -e --argjson preparing false -f scripts/check-legacy-retirement-plan.jq
+          else
+            terraform -chdir=tf show -json release.tfplan | jq -e '
+              ([.resource_changes[]? | select(.change.actions | index("delete"))] | length == 0)
+              and ([.output_changes.database_phase, .output_changes.maintenance_mode, .output_changes.dynamodb_restore_table_name]
                 | all(.before == null or .before == .after))
-            end
-          '
-      - name: Invalidate import verification before reopening PostgreSQL
-        if: inputs.operation == 'resume-postgres'
-        run: |
-          bash scripts/check-database-routing.sh postgres
-          table="$(terraform -chdir=tf output -raw dynamodb_table_name)"
-          aws dynamodb delete-item --table-name "$table" \
-            --key '{"pk":{"S":"MIGRATION"},"sk":{"S":"VERIFIED"}}'
-      - name: Record DynamoDB as the only write authority
-        if: inputs.operation == 'enable-dynamodb-writes'
-        run: |
-          # Record before apply so a partial apply can never reopen PostgreSQL.
-          if [[ "${DYNAMODB_WRITES_AUTHORIZED:-false}" != true ]]; then
-            table="$(terraform -chdir=tf output -raw dynamodb_table_name)"
-            item="$(jq -cn --arg run "$GITHUB_RUN_ID"               '{pk:{S:"MIGRATION"},sk:{S:"WRITES_AUTHORIZED"},runId:{S:$run}}')"
-            aws dynamodb put-item --table-name "$table" --item "$item"               --condition-expression 'attribute_not_exists(pk)'
+            '
           fi
       - run: terraform -chdir=tf apply -input=false -lock-timeout=5m release.tfplan
-      - name: Run legacy schema migrations when PostgreSQL serves traffic
-        if: >-
-          github.event_name == 'push' &&
-          (vars.PIXELPUSHR_DATABASE_PHASE == '' || vars.PIXELPUSHR_DATABASE_PHASE == 'postgres' || vars.PIXELPUSHR_DATABASE_PHASE == 'stage')
-        run: |
-          migration_function="$(terraform -chdir=tf output -raw migration_lambda_name)"
-          aws lambda invoke --cli-read-timeout 130 --function-name "$migration_function" "$RUNNER_TEMP/migration.json" \
-            > "$RUNNER_TEMP/migration-status.json"
-          jq -e '.StatusCode == 200 and (has("FunctionError") | not)' "$RUNNER_TEMP/migration-status.json"
-          jq -e '.migrated == true' "$RUNNER_TEMP/migration.json"
+      - name: Verify legacy retirement
+        if: env.RETIRE_LEGACY == 'true'
+        run: bash scripts/verify-legacy-retirement.sh
       - name: Verify API before publishing
         run: |
           curl --fail --silent --show-error --retry 5 --retry-all-errors \
             "$(terraform -chdir=tf output -raw api_health_url)" \
             | jq -e '.status == "ok" and .service == "api"'
       - name: Publish the web application
-        if: github.event_name == 'push'
         run: |
           web_bucket="$(terraform -chdir=tf output -raw web_bucket)"
           distribution_id="$(terraform -chdir=tf output -raw cloudfront_distribution_id)"
@@ -274,51 +160,6 @@ jobs:
           invalidation_id="$(aws cloudfront create-invalidation --distribution-id "$distribution_id" \
             --paths /index.html / --query 'Invalidation.Id' --output text)"
           aws cloudfront wait invalidation-completed --distribution-id "$distribution_id" --id "$invalidation_id"
-      - name: Verify routing and maintenance state
-        if: github.event_name == 'workflow_dispatch'
-        run: |
-          terraform -chdir=tf output -json | jq -e --arg phase "$TF_VAR_database_phase" \
-            --argjson maintenance "$TF_VAR_maintenance_mode" '
-            .database_phase.value == $phase
-            and .maintenance_mode.value == $maintenance
-            and .using_dynamodb.value == ($phase == "dynamodb")
-            and (.dynamodb_table_name.value | length > 0)
-          '
-          if [[ "$TF_VAR_database_phase" == dynamodb ]]; then
-            bash scripts/check-database-routing.sh dynamodb
-          else
-            bash scripts/check-database-routing.sh postgres
-          fi
-      - name: Verify public playback while DynamoDB is read-only
-        if: inputs.operation == 'switch-to-dynamodb'
-        run: bash scripts/verify-dynamodb-cutover.sh
-      - name: Verify API exited maintenance
-        if: inputs.operation == 'resume-postgres' || inputs.operation == 'enable-dynamodb-writes'
-        run: |
-          web_url="$(terraform -chdir=tf output -raw web_url)"
-          # A request without Origin or a session must be rejected by the auth
-          # route, rather than intercepted by maintenance mode.
-          for attempt in {1..12}; do
-            status="$(curl -sS --max-time 10 -X POST -o "$RUNNER_TEMP/resume-probe.json" \
-              -w '%{http_code}' "$web_url/api/auth/logout")" || status=000
-            if [[ "$status" == 403 ]] &&
-              jq -e '.error.code == "forbidden"' "$RUNNER_TEMP/resume-probe.json" >/dev/null; then
-              exit 0
-            fi
-            sleep 5
-          done
-          echo "The production API did not exit maintenance."
-          exit 1
-      - name: Drain source writes and verify the import
-        if: github.event_name == 'workflow_dispatch' && inputs.operation == 'import-dynamodb'
-        run: bash scripts/import-dynamodb-workflow.sh
-      - name: Upload verification report
-        if: github.event_name == 'workflow_dispatch' && inputs.operation == 'import-dynamodb'
-        uses: actions/upload-artifact@v4
-        with:
-          name: dynamodb-import-report
-          path: ${{ runner.temp }}/dynamodb-import-report.json
-          if-no-files-found: error
       - name: Smoke test the deployed site
         run: |
           curl --fail --silent --show-error --retry 5 --retry-all-errors \

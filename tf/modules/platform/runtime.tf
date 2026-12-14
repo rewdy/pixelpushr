@@ -87,6 +87,7 @@ resource "aws_iam_role_policy" "app" {
 }
 
 resource "aws_cloudwatch_log_group" "api" {
+  count             = local.legacy_enabled ? 1 : 0
   name              = "/aws/lambda/${local.name}-api"
   retention_in_days = 14
 }
@@ -96,6 +97,7 @@ resource "aws_cloudwatch_log_group" "migrate" {
   retention_in_days = 14
 }
 resource "aws_cloudwatch_log_group" "media_cleanup" {
+  count             = local.legacy_enabled ? 1 : 0
   name              = "/aws/lambda/${local.name}-media-cleanup"
   retention_in_days = 14
 }
