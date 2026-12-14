@@ -12,6 +12,8 @@ export type QueueState = {
   pending: PlayerManifest | null;
   manifest: PlayerManifest;
   overrideId: string | null;
+  overrideResolvedAt: number;
+  interruptedUrls: string[];
 };
 
 const winnerAt = (
@@ -30,36 +32,56 @@ const winnerAt = (
         left.assignmentId.localeCompare(right.assignmentId),
     )[0] ?? null;
 
-/** Starts playback from the first manifest queue. */
-export const initialQueue = (manifest: PlayerManifest): QueueState => ({
-  queue: manifest.activeQueue,
-  index: 0,
-  cycle: 0,
-  version: manifest.version,
-  pending: null,
-  manifest,
-  overrideId: manifest.override?.assignmentId ?? null,
-});
+const effectiveOverride = (manifest: PlayerManifest, serverNow: number) => {
+  if (manifest.overrideWindows) return winnerAt(manifest, serverNow);
+  const override = manifest.override;
+  return override && serverNow < Date.parse(override.endAt) ? override : null;
+};
 
-/** Holds a normal manifest update until the existing queue completes. */
+/** Starts playback from the first effective queue. */
+export const initialQueue = (
+  manifest: PlayerManifest,
+  serverNow = Date.parse(manifest.serverTime),
+): QueueState => {
+  const override = effectiveOverride(manifest, serverNow);
+  return {
+    queue: override?.queue ?? manifest.normalQueue,
+    index: 0,
+    cycle: 0,
+    version: manifest.version,
+    pending: null,
+    manifest,
+    overrideId: override?.assignmentId ?? null,
+    overrideResolvedAt: serverNow,
+    interruptedUrls: [],
+  };
+};
+
+/** Holds same-assignment queue edits until the existing queue completes. */
 export const receiveManifest = (
   state: QueueState,
   manifest: PlayerManifest,
+  serverNow = Date.parse(manifest.serverTime),
 ): QueueState => {
-  const nextOverrideId = manifest.override?.assignmentId ?? null;
-  if (nextOverrideId !== state.overrideId) return initialQueue(manifest);
-  if (nextOverrideId)
-    return JSON.stringify(state.queue) === JSON.stringify(manifest.activeQueue)
-      ? { ...state, manifest, version: manifest.version, pending: null }
-      : initialQueue(manifest);
-  if (state.queue.length === 0) return initialQueue(manifest);
-  const unchanged =
-    JSON.stringify(state.queue) === JSON.stringify(manifest.normalQueue);
+  const resolvedAt = Math.max(serverNow, state.overrideResolvedAt);
+  const next = initialQueue(manifest, resolvedAt);
+  if (next.overrideId !== state.overrideId)
+    return { ...next, cycle: state.cycle + 1 };
+  if (state.index < 0)
+    return {
+      ...next,
+      index: -1,
+      cycle: state.cycle,
+      interruptedUrls: state.interruptedUrls,
+    };
+  if (state.queue.length === 0) return { ...next, cycle: state.cycle + 1 };
+  const unchanged = JSON.stringify(state.queue) === JSON.stringify(next.queue);
   return {
     ...state,
     manifest,
     version: manifest.version,
-    pending: unchanged ? null : manifest,
+    overrideResolvedAt: resolvedAt,
+    pending: unchanged ? null : { ...manifest, activeQueue: next.queue },
   };
 };
 
@@ -68,7 +90,8 @@ export const applyTimedOverride = (
   state: QueueState,
   serverNow: number,
 ): QueueState => {
-  const winner = winnerAt(state.manifest, serverNow);
+  const resolvedAt = Math.max(serverNow, state.overrideResolvedAt);
+  const winner = effectiveOverride(state.manifest, resolvedAt);
   if ((winner?.assignmentId ?? null) === state.overrideId) return state;
   return {
     ...state,
@@ -76,16 +99,24 @@ export const applyTimedOverride = (
     index: 0,
     cycle: state.cycle + 1,
     overrideId: winner?.assignmentId ?? null,
+    overrideResolvedAt: resolvedAt,
     pending: null,
+    interruptedUrls: [],
   };
 };
 
-/** Advances one item, activating any pending normal update at queue rollover. */
+/** Advances one item, activating any pending queue update at rollover. */
 export const advanceQueue = (state: QueueState): QueueState => {
   if (state.index + 1 < state.queue.length)
     return { ...state, index: state.index + 1, cycle: state.cycle + 1 };
-  if (state.pending && !state.overrideId)
-    return { ...initialQueue(state.pending), cycle: state.cycle + 1 };
+  if (state.pending)
+    return {
+      ...state,
+      queue: state.pending.activeQueue,
+      index: 0,
+      cycle: state.cycle + 1,
+      pending: null,
+    };
   return { ...state, index: 0, cycle: state.cycle + 1 };
 };
 

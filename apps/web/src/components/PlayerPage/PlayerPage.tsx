@@ -20,6 +20,7 @@ import {
   receiveManifest,
 } from "../../helpers/playerQueue";
 import {
+  playerMediaTimeoutMs,
   preparePlayerAssets,
   startupAssetKey,
 } from "../../helpers/playerStartup";
@@ -36,7 +37,6 @@ const pollMs = Math.max(
   Number(import.meta.env.VITE_PLAYER_POLL_MS ?? 15000),
 );
 const heartbeatMs = 30000;
-const startupTimeoutMs = 10000;
 const failedMediaRetryMs = 30000;
 
 type Preparation = {
@@ -74,8 +74,7 @@ const Player = ({ token }: { token: string }) => {
   const mediaRetryTimer = useRef<number | null>(null);
   const stateRef = useRef<QueueState | null>(null);
   const videoAdvanced = useRef(false);
-  const videoFallbackTimer = useRef<number | null>(null);
-  const cancelVideoFade = useRef<(() => void) | null>(null);
+  const recoveringVideo = useRef<{ key: string; url: string } | null>(null);
   const boundary = useRef<{ key: string; at: number } | null>(null);
   const failedUrls = useRef(new Map<string, number>());
   const clockOffsetMs = useRef(0);
@@ -106,25 +105,29 @@ const Player = ({ token }: { token: string }) => {
   const videoMode = item?.videoMode;
   const repeatDurationMs = item?.repeatDurationMs;
   const nextPlayable = useCallback((current: QueueState) => {
-    const isSkipped = ({ queue, index }: QueueState) => {
-      const target = queue[index];
-      return target && (failedUrls.current.get(target.url) ?? 0) > Date.now();
-    };
+    if (!current.queue.length && !current.pending) return current;
     const first = advanceQueue(current);
     let next = first;
     let retry = first;
     const attempts =
       current.queue.length + (current.pending?.activeQueue.length ?? 0);
     for (let count = 0; count < attempts; count++) {
-      if (!isSkipped(next)) return next;
+      const target = next.queue[next.index];
+      if (
+        target &&
+        !current.interruptedUrls.includes(target.url) &&
+        (failedUrls.current.get(target.url) ?? 0) <= Date.now()
+      )
+        return next;
       const successor = advanceQueue(next);
       if (successor.queue !== next.queue) retry = successor;
       next = successor;
     }
     // Honor a pending rollover even when every candidate failed to preload.
-    return retry;
+    return current.interruptedUrls.length ? { ...retry, index: -1 } : retry;
   }, []);
-  const nextState = started && state ? nextPlayable(state) : null;
+  const nextState =
+    started && state && state.index >= 0 ? nextPlayable(state) : null;
   const nextItem =
     nextState !== state ? nextState?.queue[nextState.index] : undefined;
   const nextKey = nextState ? queueItemKey(nextState) : null;
@@ -168,11 +171,27 @@ const Player = ({ token }: { token: string }) => {
     [],
   );
   const advance = useCallback(
-    (expectedKey?: string) =>
+    (expectedKey: string, error?: { url: string; interrupted: boolean }) =>
       updateState((current) => {
-        if (!current || (expectedKey && queueItemKey(current) !== expectedKey))
-          return current;
-        return nextPlayable(current);
+        if (!current || queueItemKey(current) !== expectedKey) return current;
+        const effective = applyTimedOverride(
+          current,
+          Date.now() + clockOffsetMs.current,
+        );
+        if (effective !== current) return effective;
+        const interruptedUrl = error?.interrupted
+          ? error.url
+          : recoveringVideo.current?.key === expectedKey
+            ? recoveringVideo.current.url
+            : null;
+        return nextPlayable({
+          ...current,
+          interruptedUrls: interruptedUrl
+            ? [...current.interruptedUrls, interruptedUrl]
+            : error
+              ? current.interruptedUrls
+              : [],
+        });
       }),
     [nextPlayable, updateState],
   );
@@ -185,7 +204,7 @@ const Player = ({ token }: { token: string }) => {
       queue,
       offline,
       controller.signal,
-      startupTimeoutMs,
+      playerMediaTimeoutMs,
     ).then((ready) => {
       if (!controller.signal.aborted)
         setPreparation({ key: startupKey, ready });
@@ -215,7 +234,7 @@ const Player = ({ token }: { token: string }) => {
 
   useEffect(() => {
     if (!startupKey || !itemKey) return;
-    const timer = window.setTimeout(rejectStartupItem, startupTimeoutMs);
+    const timer = window.setTimeout(rejectStartupItem, playerMediaTimeoutMs);
     return () => window.clearTimeout(timer);
   }, [startupKey, itemKey, rejectStartupItem]);
 
@@ -230,38 +249,72 @@ const Player = ({ token }: { token: string }) => {
     setStarted(true);
   };
 
-  const tryStartFade = useCallback(() => {
-    const currentBoundary = boundary.current;
-    if (!currentBoundary) return;
-    setPreload((current) => {
+  const fadeRemaining = useCallback(
+    (sourceKey: string, target: ManifestItem) => {
+      const currentBoundary = boundary.current;
       if (
-        !current ||
-        current.sourceKey !== currentBoundary.key ||
-        !current.ready ||
-        current.failed ||
-        current.started
+        !currentBoundary ||
+        currentBoundary.key !== sourceKey ||
+        recoveringVideo.current?.key === sourceKey
       )
-        return current;
+        return 0;
       const remaining = currentBoundary.at - performance.now();
-      if (remaining <= 0 || remaining > playerCrossfadeMs) return current;
-      return { ...current, started: true, fadeMs: remaining };
+      if (remaining <= 0 || remaining > playerCrossfadeMs) return 0;
+      const live = stateRef.current;
+      const outgoing = live?.queue[live.index];
+      if (
+        live?.overrideId &&
+        outgoing?.kind === "video" &&
+        outgoing.url === target.url
+      ) {
+        const serverNow = Date.now() + clockOffsetMs.current;
+        // Avoid showing the beginning of another pass if the override ends first.
+        if (
+          live.manifest.transitions.some(({ at, overrideId }) => {
+            const time = Date.parse(at);
+            return (
+              overrideId !== live.overrideId &&
+              time > live.overrideResolvedAt &&
+              time <= serverNow + remaining
+            );
+          })
+        )
+          return 0;
+      }
+      return remaining;
+    },
+    [],
+  );
+
+  const tryStartFade = useCallback(() => {
+    setPreload((current) => {
+      if (!current?.ready || current.failed || current.started) return current;
+      const remaining = fadeRemaining(current.sourceKey, current.item);
+      return remaining
+        ? { ...current, started: true, fadeMs: remaining }
+        : current;
     });
-  }, []);
+  }, [fadeRemaining]);
 
   useEffect(() => {
-    setPreload(
-      itemKey && nextKey && nextItem && nextSignature
-        ? {
-            sourceKey: itemKey,
-            targetKey: nextKey,
-            signature: nextSignature,
-            item: nextItem,
-            ready: false,
-            failed: false,
-            started: false,
-            fadeMs: 0,
-          }
-        : null,
+    setPreload((current) =>
+      current &&
+      current.sourceKey === itemKey &&
+      current.targetKey === nextKey &&
+      current.signature === nextSignature
+        ? current
+        : itemKey && nextKey && nextItem && nextSignature
+          ? {
+              sourceKey: itemKey,
+              targetKey: nextKey,
+              signature: nextSignature,
+              item: nextItem,
+              ready: false,
+              failed: false,
+              started: false,
+              fadeMs: 0,
+            }
+          : null,
     );
   }, [itemKey, nextKey, nextSignature, nextItem]);
 
@@ -270,14 +323,11 @@ const Player = ({ token }: { token: string }) => {
     videoAdvanced.current = false;
     setAudioBlocked(false);
     return () => {
-      if (videoFallbackTimer.current !== null)
-        window.clearTimeout(videoFallbackTimer.current);
-      videoFallbackTimer.current = null;
       if (mediaRetryTimer.current !== null)
         window.clearTimeout(mediaRetryTimer.current);
       mediaRetryTimer.current = null;
-      cancelVideoFade.current?.();
-      cancelVideoFade.current = null;
+      if (recoveringVideo.current?.key === itemKey)
+        recoveringVideo.current = null;
       boundary.current = null;
     };
   }, [itemKey]);
@@ -287,10 +337,7 @@ const Player = ({ token }: { token: string }) => {
     clockOffsetMs.current = readClockOffset(token);
     if (cached) {
       updateState(() =>
-        applyTimedOverride(
-          initialQueue(cached),
-          Date.now() + clockOffsetMs.current,
-        ),
+        initialQueue(cached, Date.now() + clockOffsetMs.current),
       );
       setOffline(true);
     }
@@ -323,16 +370,13 @@ const Player = ({ token }: { token: string }) => {
         }
         setUnavailable(false);
         setOffline(false);
-        updateState((current) =>
-          current && startedRef.current
-            ? receiveManifest(current, manifest)
-            : manifest.overrideWindows
-              ? applyTimedOverride(
-                  initialQueue(manifest),
-                  Date.now() + clockOffsetMs.current,
-                )
-              : initialQueue(manifest),
-        );
+        updateState((current) => {
+          const serverNow = Date.now() + clockOffsetMs.current;
+          if (!current || !startedRef.current)
+            return initialQueue(manifest, serverNow);
+          const next = receiveManifest(current, manifest, serverNow);
+          return next.index < 0 ? nextPlayable(next) : next;
+        });
         void cacheManifest(token, manifest, clockOffsetMs.current).catch(
           () => undefined,
         );
@@ -368,7 +412,7 @@ const Player = ({ token }: { token: string }) => {
       window.removeEventListener("pageshow", resume);
       window.clearInterval(poller);
     };
-  }, [token, updateState]);
+  }, [token, nextPlayable, updateState]);
 
   useEffect(() => {
     if (!state) return;
@@ -470,74 +514,66 @@ const Player = ({ token }: { token: string }) => {
   ]);
 
   const onMediaError = useCallback(
-    (url: string, key: string) => {
+    (url: string, key: string, interrupted: boolean) => {
+      const current = stateRef.current;
+      if (!current || queueItemKey(current) !== key) return;
       failedUrls.current.set(url, Date.now() + failedMediaRetryMs);
       if (mediaRetryTimer.current !== null) return;
       mediaRetryTimer.current = window.setTimeout(() => {
         mediaRetryTimer.current = null;
-        advance(key);
+        advance(key, { url, interrupted });
       }, 1000);
     },
     [advance],
   );
   const finishVideoOnce = () => {
-    if (videoAdvanced.current) return;
+    if (!itemKey || videoAdvanced.current) return;
     videoAdvanced.current = true;
-    if (videoFallbackTimer.current !== null)
-      window.clearTimeout(videoFallbackTimer.current);
-    advance(itemKey ?? undefined);
+    advance(itemKey);
   };
   const onVideoTimeUpdate = (video: HTMLVideoElement) => {
-    if (
-      item?.videoMode === "once" &&
-      Number.isFinite(video.duration) &&
-      !videoAdvanced.current
-    ) {
-      const remaining = (video.duration - video.currentTime) * 1000;
-      if (itemKey && remaining > 0)
-        boundary.current = { key: itemKey, at: performance.now() + remaining };
-      if (remaining <= playerCrossfadeMs && remaining > 0) tryStartFade();
-      if (remaining <= 50) finishVideoOnce();
+    if (!itemKey || item?.videoMode !== "once" || videoAdvanced.current) return;
+    const remaining = (video.duration - video.currentTime) * 1000;
+    if (!Number.isFinite(remaining) || video.seeking) return;
+    if (remaining <= 0) {
+      finishVideoOnce();
+      return;
     }
+    if (video.paused || video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA)
+      return;
+    boundary.current = { key: itemKey, at: performance.now() + remaining };
+    if (remaining <= playerCrossfadeMs) tryStartFade();
   };
 
   const onVideoPlaying = (video: HTMLVideoElement) => {
-    if (
-      item?.videoMode !== "once" ||
-      !Number.isFinite(video.duration) ||
-      video.duration <= 0
-    )
-      return;
-    if (videoFallbackTimer.current !== null)
-      window.clearTimeout(videoFallbackTimer.current);
-    cancelVideoFade.current?.();
-    const remaining = (video.duration - video.currentTime) * 1000;
-    const at = performance.now() + remaining;
-    if (itemKey) boundary.current = { key: itemKey, at };
-    cancelVideoFade.current = schedulePlaybackDeadline(
-      at - playerCrossfadeMs,
-      tryStartFade,
+    if (recoveringVideo.current?.key === itemKey)
+      recoveringVideo.current = null;
+    onVideoTimeUpdate(video);
+  };
+  const suspendVideoFade = () => {
+    if (videoMode === "once") boundary.current = null;
+    setPreload((current) =>
+      current?.sourceKey === itemKey && current.started
+        ? { ...current, started: false }
+        : current,
     );
-    videoFallbackTimer.current = window.setTimeout(
-      finishVideoOnce,
-      Math.max(100, remaining + 250),
-    );
+  };
+  const onVideoRecovering = () => {
+    if (!itemKey || !item) return;
+    recoveringVideo.current = { key: itemKey, url: item.url };
+    suspendVideoFade();
   };
 
   const onIncomingReady = () => {
     setPreload((current) => {
       if (!current || current !== visiblePreload || current.ready)
         return current;
-      const currentBoundary = boundary.current;
-      const remaining =
-        currentBoundary?.key === current.sourceKey
-          ? currentBoundary.at - performance.now()
-          : 0;
+      const remaining = fadeRemaining(current.sourceKey, current.item);
       return {
         ...current,
         ready: true,
-        started: remaining > 0 && remaining <= playerCrossfadeMs,
-        fadeMs: Math.max(0, Math.min(playerCrossfadeMs, remaining)),
+        started: remaining > 0,
+        fadeMs: remaining,
       };
     });
   };
@@ -563,11 +599,13 @@ const Player = ({ token }: { token: string }) => {
         </div>
       ) : !item ? (
         <div className={classes.empty}>
-          {offline
-            ? "Waiting for cached content"
-            : startupKey
-              ? "Waiting for playable media"
-              : "Waiting for a playlist"}
+          {state && state.index < 0
+            ? "Waiting for playable media"
+            : offline
+              ? "Waiting for cached content"
+              : startupKey
+                ? "Waiting for playable media"
+                : "Waiting for a playlist"}
         </div>
       ) : null}
       {!unavailable && item && (
@@ -582,14 +620,20 @@ const Player = ({ token }: { token: string }) => {
             fadingOut={!!visiblePreload?.started}
             fadeMs={visiblePreload?.fadeMs ?? 0}
             onReady={startPlayback}
-            onFailed={() => {
-              if (started) onMediaError(item.url, itemKey ?? "");
-              else rejectStartupItem();
+            onFailed={(interrupted) => {
+              if (started && itemKey) {
+                if (interrupted) onVideoRecovering();
+                onMediaError(item.url, itemKey, interrupted);
+              } else rejectStartupItem();
             }}
             onAudioBlocked={setAudioBlocked}
             onVideoEnded={finishVideoOnce}
             onVideoTimeUpdate={onVideoTimeUpdate}
             onVideoPlaying={onVideoPlaying}
+            onVideoBuffering={() => {
+              if (videoMode === "once") suspendVideoFade();
+            }}
+            onVideoRecovering={onVideoRecovering}
           />
           {visiblePreload && (
             <PlayerMediaLayer

@@ -112,3 +112,70 @@ test("known override boundaries interrupt and restore the latest normal queue", 
     "new-brand",
   );
 });
+
+test("edits to the winning override wait for its queue to roll over", () => {
+  const now = Date.parse("2026-09-26T12:00:01.000Z");
+  const winner = {
+    assignmentId: "override",
+    priority: 1,
+    startAt: "2026-09-26T12:00:00.000Z",
+    endAt: "2026-09-26T12:05:00.000Z",
+    queue: [item("a"), item("b")],
+  };
+  const active = {
+    ...manifest("v1", ["normal"]),
+    serverTime: new Date(now).toISOString(),
+    activeQueue: winner.queue,
+    override: winner,
+    overrideWindows: [winner],
+  };
+  const original = initialQueue(active);
+  const edit = { ...winner, queue: [item("c")] };
+  const updated = receiveManifest(
+    original,
+    {
+      ...active,
+      version: "v2",
+      activeQueue: edit.queue,
+      override: edit,
+      overrideWindows: [edit],
+    },
+    now + 100,
+  );
+  expect(updated.cycle).toBe(original.cycle);
+  expect(updated.queue).toBe(original.queue);
+  const second = advanceQueue(updated);
+  expect(second.queue[second.index]?.id).toBe("b");
+  const rolled = advanceQueue(second);
+  expect(rolled.queue[rolled.index]?.id).toBe("c");
+  expect(rolled.overrideId).toBe(winner.assignmentId);
+  expect(rolled.pending).toBeNull();
+});
+
+test("late responses and backward corrections cannot reopen a crossed override", () => {
+  const end = Date.parse("2026-09-26T12:05:00.000Z");
+  const winner = {
+    assignmentId: "override",
+    priority: 1,
+    startAt: "2026-09-26T12:00:00.000Z",
+    endAt: new Date(end).toISOString(),
+    queue: [item("override")],
+  };
+  const preBoundary = {
+    ...manifest("late", ["brand"]),
+    serverTime: new Date(end - 10).toISOString(),
+    activeQueue: winner.queue,
+    override: winner,
+    overrideWindows: [winner],
+  };
+  const active = initialQueue(preBoundary);
+  expect(active.overrideId).toBe(winner.assignmentId);
+  const adopted = receiveManifest(active, preBoundary, end);
+  expect(adopted.overrideId).toBeNull();
+  expect(adopted.queue[0]?.id).toBe("brand");
+  const expired = applyTimedOverride(active, end);
+  const late = receiveManifest(expired, preBoundary, end - 5);
+  expect(late.cycle).toBe(expired.cycle);
+  expect(late.overrideId).toBeNull();
+  expect(applyTimedOverride(late, end - 20)).toBe(late);
+});
