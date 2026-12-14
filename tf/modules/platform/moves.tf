@@ -107,3 +107,13 @@ moved {
   from = aws_lambda_permission.media_cleanup_schedule
   to   = aws_lambda_permission.media_cleanup_schedule[0]
 }
+
+moved {
+  from = aws_cloudwatch_log_group.api
+  to   = aws_cloudwatch_log_group.api[0]
+}
+
+moved {
+  from = aws_cloudwatch_log_group.media_cleanup
+  to   = aws_cloudwatch_log_group.media_cleanup[0]
+}

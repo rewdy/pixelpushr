@@ -82,6 +82,12 @@ resource "aws_route_table_association" "private" {
 }
 
 resource "aws_security_group" "lambda" {
+  # Keep ENI cleanup permissions until the VPC security group is gone.
+  depends_on = [aws_iam_role_policy_attachment.vpc, aws_iam_role_policy_attachment.import]
+  timeouts {
+    delete = "45m"
+  }
+
   count       = local.legacy_enabled ? 1 : 0
   name        = "${local.name}-lambda"
   description = "Signage API and migration Lambda outbound traffic"
@@ -129,7 +135,7 @@ resource "aws_db_instance" "main" {
   publicly_accessible         = false
   backup_retention_period     = 7
   deletion_protection         = var.environment == "production" && !var.allow_legacy_retirement
-  skip_final_snapshot         = var.environment != "production"
+  skip_final_snapshot         = var.environment != "production" || var.allow_legacy_retirement
   final_snapshot_identifier   = var.environment == "production" ? "${local.name}-final" : null
   apply_immediately           = false
 }

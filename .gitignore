@@ -17,3 +17,4 @@ tf/*.tfstate*
 tf/*.tfplan
 tf/*.tfvars
 !tf/*.tfvars.example
+!tf/production.auto.tfvars
