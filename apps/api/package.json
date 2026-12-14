@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "dev": "bun --watch src/local.ts",
-    "build": "bun build src/lambda.ts src/migrateLambda.ts src/cleanupLambda.ts src/dynamoLambda.ts src/dynamoCleanupLambda.ts src/importLambda.ts --outdir dist --target node",
+    "build": "bun build src/dynamoLambda.ts src/dynamoCleanupLambda.ts --outdir dist --target node",
     "typecheck": "tsc -p tsconfig.json",
     "db:generate": "drizzle-kit generate",
     "db:dynamo:init": "bun src/dynamo/initLocal.ts",

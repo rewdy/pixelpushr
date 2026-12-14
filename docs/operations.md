@@ -44,7 +44,7 @@ When media is replaced or deleted, the old published object and poster remain av
 
 ## AWS deployment
 
-The Terraform root is `tf/`, with infrastructure in `tf/modules/platform/`. It creates two private and two public subnets across two availability zones, a single NAT gateway, private RDS PostgreSQL with an RDS-managed master secret, an HTTP API backed by Hono Lambda, S3 buckets for the SPA and media, one CloudFront distribution routing `/api/*` and `/media/*`, a Cognito user pool, SES sender identity, and CloudWatch log groups. Private Lambda access to Cognito, SES, S3, Secrets Manager, and public key discovery goes through NAT. A single NAT is economical for the MVP but is not highly available across availability zones. RDS and the NAT gateway incur ongoing charges even when idle.
+The Terraform root is `tf/`, with infrastructure in `tf/modules/platform/`. It defines an on-demand DynamoDB table, an HTTP API and cleanup job backed by Lambda, S3 buckets for the SPA and media, CloudFront routing for `/api/*` and `/media/*`, Cognito, SES, and CloudWatch log groups. The Lambdas use AWS-managed networking.
 
 Production configuration lives in [tf/main.tf](../tf/main.tf). The site is `https://pixelpushr.app` in `us-east-1`, with `invites@pixelpushr.app` as the invitation sender. The domain must already delegate to its public Route 53 zone. Terraform requests the ACM certificate in **us-east-1**, creates the DNS validation record in that zone, and waits up to 30 minutes during apply for ACM to issue it before creating CloudFront.
 
@@ -58,7 +58,7 @@ The backend in [tf/versions.tf](../tf/versions.tf) stores state at `s3://drewmey
 
 Pull requests and pushes to `main` run lint, type checking, production builds, Lambda packaging, Terraform validation, and all three test suites. A same-repository PR also runs Terraform plan using the `pixelpushr-github-plan` OIDC role with read-only infrastructure and state permissions. Its trust policy uses the repository's `pull_request` subject. Fork PRs run the verification job without AWS credentials.
 
-A passing push to `main` deploys through the GitHub `production` environment using the `pixelpushr-github-deploy` OIDC role. Its trust policy uses the repository's `environment:production` subject. Restrict the environment to `main`. Before applying a plan, the deploy job checks that the required session encryption secret has an active version. The deploy role needs `secretsmanager:DescribeSecret` on that secret. After applying the plan and running the migration Lambda, the job verifies API health before publishing the SPA. It checks the site and API again after invalidating the CloudFront HTML entry. The operator still needs to complete the browser walkthrough for the first deployment.
+A passing push to `main` deploys through the GitHub `production` environment using the `pixelpushr-github-deploy` OIDC role. Its trust policy uses the repository's `environment:production` subject. Restrict the environment to `main`. Before applying a plan, the deploy job checks that the required session encryption secret has an active version. Terraform looks up the secret metadata during planning. The plan and deploy roles need `secretsmanager:DescribeSecret` on that secret. After applying the plan and running the migration Lambda, the job verifies API health before publishing the SPA. It checks the site and API again after invalidating the CloudFront HTML entry. The operator still needs to complete the browser walkthrough for the first deployment.
 
 After GitHub Actions reports a successful deployment, open the production site
 and follow the browser-window walkthrough. The API returns HTTP 503 from
@@ -70,7 +70,7 @@ caches media for up to a day.
 
 Signing in creates a seven-day session that survives closing and reopening the browser. The API renews short-lived Cognito access credentials as administrators use the console. Renewal preserves the original sign-in deadline. Signing out revokes the application session and attempts to revoke the Cognito refresh credential. A Cognito-side account change or token revocation outside of pixelpushr can take up to the remaining 15-minute access credential lifetime to be observed during ordinary console use. The API checks workspace membership on every admin request and requires the current verified email for Cognito invitation redemption.
 
-Before deploying the session change, provision a Secrets Manager secret named `pixelpushr-production-us-east-1/session-encryption` in the production account and region. Set its string value to a random 32-byte key encoded as 64 hexadecimal characters using your normal secret-management workflow. The API and cleanup Lambda load the key at startup and the key value stays out of Terraform state. Deploy the database migration, API, and web build as a coordinated release. Existing users sign in again once. If replacing the encryption key, invalidate the existing application sessions and restart the Lambda execution environments with the new value. In Cognito-backed local development, set `SESSION_ENCRYPTION_KEY` directly in the API environment. The local identity provider needs no session encryption key.
+Before deploying the session change, provision a Secrets Manager secret named `pixelpushr-production-us-east-1/session-encryption` in the production account and region. Set its string value to a random 32-byte key encoded as 64 hexadecimal characters using your normal secret-management workflow. The API and cleanup Lambda load the key at startup and the key value stays out of Terraform state. If replacing the encryption key, invalidate the existing application sessions and restart the Lambda execution environments with the new value. In Cognito-backed local development, set `SESSION_ENCRYPTION_KEY` directly in the API environment. The local identity provider needs no session encryption key.
 
 Use the configured `PUBLIC_WEB_URL` origin to access the console. The API checks this origin on write requests and sends the session credential in a host-only, HTTP-only cookie with SameSite=Lax and Secure on HTTPS. The CloudFront API behavior uses the all-viewer-except-host origin request policy, which forwards cookies and the Origin header. API caching is disabled and private responses also specify `Cache-Control: no-store`. The scheduled cleanup and the local `media:cleanup` command remove expired session rows. When verifying a deployed release, check sign-in, automatic renewal after the Cognito access credential expires, logout, and the original session deadline through the CloudFront origin.
 
@@ -86,32 +86,23 @@ The API verifies expiration when it reads the session, so access expires even
 while an expired row is waiting for TTL cleanup. A conditional refresh lease
 prevents competing requests from publishing different provider credentials.
 
-### PostgreSQL to DynamoDB cutover
+### Infrastructure changes and recovery
 
-Production infrastructure changes go through reviewed Terraform code and the
-normal GitHub Actions deploy. The desired production database phase is set
-in [production.auto.tfvars](../tf/production.auto.tfvars).
+Change the desired infrastructure in `tf/` and open a pull request. Review the
+Terraform plan on the PR, especially replacements and deletions. A merge to
+`main` runs the same production job for every change. It plans from the merged
+code and applies that saved plan. The Terraform configuration determines the
+topology. GitHub variables and manual workflow inputs are unnecessary.
 
-The existing installation was imported and switched to DynamoDB on
-2026-12-13. PostgreSQL was frozen before import and remained frozen after
-DynamoDB began accepting writes. The import reconciled saved records and the
-live public display manifest matched the source. Follow the DynamoDB recovery
-procedure below if the current release needs to be rolled back.
+DynamoDB uses deletion protection and point-in-time recovery. For an application
+rollback, deploy a compatible release against the current table. For a data
+restore, restore to a new table, verify the recovery point, and review a
+Terraform change that points the Lambdas and their IAM policies at the verified
+table. Preserve the original table during recovery.
 
-The retirement deployment uses the existing GitHub production job. It verifies
-that DynamoDB serves API traffic and cleanup and that no unrelated interface
-uses the dedicated VPC. It creates and verifies a tagged, encrypted final RDS
-snapshot before disabling deletion protection. The saved retirement plan can
-delete only the known legacy resources. The workflow verifies that PostgreSQL,
-NAT, its public IPv4 allocation, and the dedicated VPC are gone. The encrypted
-snapshot is retained for recovery and incurs storage charges.
-
-For an application rollback, deploy a DynamoDB-compatible release against the
-active table. For table recovery, restore to a new DynamoDB table, verify its
-keys, access policy, TTL, deletion protection and point-in-time recovery, then
-configure `dynamodb_restore_table_name` for the production deployment. Record
-the recovery point and any later writes before opening the restored table for
-writes.
+The PostgreSQL-to-DynamoDB migration and legacy infrastructure retirement are
+recorded in [the OpenSpec change](../openspec/changes/migrate-to-dynamodb/tasks.md).
+The encrypted retirement snapshot is retained separately from the serving stack.
 
 #### Local DynamoDB capacity estimates
 
