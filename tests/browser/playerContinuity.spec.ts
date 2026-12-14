@@ -252,6 +252,13 @@ test("a failed video source resumes from cache and keeps its configured deadline
   const interrupted = await active.evaluate((element: HTMLVideoElement) => {
     const checkpoint = element.currentTime;
     const startedAt = Date.now() - checkpoint * 1000;
+    element.addEventListener(
+      "seeked",
+      () => {
+        element.dataset.recoveryPosition = String(element.currentTime);
+      },
+      { once: true },
+    );
     const observe: VideoFrameRequestCallback = (_time, frame) => {
       if (
         element.currentSrc.startsWith("blob:") &&
@@ -268,11 +275,23 @@ test("a failed video source resumes from cache and keeps its configured deadline
   });
 
   await expect(active).toHaveAttribute("src", /^blob:/);
+  await expect(active).toHaveAttribute("data-recovery-position", /.+/);
   await expect(active).toHaveAttribute("data-first-recovery-frame", /.+/);
+  const recoveryPosition = Number(
+    await active.getAttribute("data-recovery-position"),
+  );
+  expect(Math.abs(recoveryPosition - interrupted.checkpoint)).toBeLessThan(
+    0.01,
+  );
   const firstFrame = Number(
     await active.getAttribute("data-first-recovery-frame"),
   );
-  expect(firstFrame).toBeGreaterThanOrEqual(interrupted.checkpoint - 0.05);
+  // The fixture runs at 10 fps. Its frame timestamp can precede the seek
+  // target by up to one frame even when the media clock seeks accurately.
+  const fixtureFrameSeconds = 1 / 10;
+  expect(firstFrame).toBeGreaterThanOrEqual(
+    recoveryPosition - fixtureFrameSeconds,
+  );
   expect(firstFrame).toBeLessThan(interrupted.checkpoint + 0.35);
   await waitForPosition(page, interrupted.checkpoint + 0.25);
   await page.waitForFunction(
