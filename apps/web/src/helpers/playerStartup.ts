@@ -3,6 +3,9 @@ import { offlineMediaUrl } from "./playerCache";
 
 const preparationConcurrency = 4;
 
+/** Bounds startup preparation and recovery of an unreadable video source. */
+export const playerMediaTimeoutMs = 10_000;
+
 /** Identifies a distinct media source in the startup queue. */
 export const startupAssetKey = ({ kind, url }: ManifestItem) =>
   JSON.stringify([kind, url]);

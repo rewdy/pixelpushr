@@ -159,7 +159,7 @@ export const PlayerDiagnostics = ({
         {state?.pending && (
           <Queue
             label="Queued for next rollover"
-            items={state.pending.normalQueue}
+            items={state.pending.activeQueue}
             failedUrls={failedUrls}
           />
         )}
