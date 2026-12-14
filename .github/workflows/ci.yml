@@ -43,7 +43,6 @@ jobs:
         with:
           name: release
           path: |
-            artifacts/lambda.zip
             artifacts/dynamodb-lambda.zip
             apps/web/dist/
           if-no-files-found: error
@@ -55,8 +54,6 @@ jobs:
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository
     needs: verify
-    env:
-      TF_VAR_dynamodb_restore_table_name: ${{ vars.PIXELPUSHR_DYNAMODB_RESTORE_TABLE_NAME }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -83,9 +80,7 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: verify
     runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      TF_VAR_dynamodb_restore_table_name: ${{ vars.PIXELPUSHR_DYNAMODB_RESTORE_TABLE_NAME }}
+    timeout-minutes: 60
     environment: production
     concurrency:
       group: pixelpushr-production
@@ -106,46 +101,9 @@ jobs:
         with:
           role-to-assume: arn:aws:iam::390847857761:role/pixelpushr-github-deploy
           aws-region: us-east-1
-      - name: Check production prerequisites
-        run: bash scripts/check-production-prerequisites.sh
       - run: terraform -chdir=tf init -input=false -lockfile=readonly
-      - name: Check the deployed database phase
-        run: |
-          deployed="$(terraform -chdir=tf output -json)"
-          current="$(jq -r '.database_phase.value // "postgres"' <<< "$deployed")"
-          desired="$(terraform -chdir=tf console -no-color <<< 'var.database_phase' | jq -er .)"
-          maintenance="$(jq -r '.maintenance_mode.value // false' <<< "$deployed")"
-          restored="$(jq -r '.dynamodb_restore_table_name.value // ""' <<< "$deployed")"
-          if [[ "$maintenance" != false || "$restored" != "$TF_VAR_dynamodb_restore_table_name" ]]; then
-            echo "Deployment requires the active table configuration and maintenance to be off."
-            exit 1
-          fi
-          if [[ "$current" == dynamodb && "$desired" == retired && -z "$restored" ]]; then
-            echo "RETIRE_LEGACY=true" >> "$GITHUB_ENV"
-          elif [[ "$current" != "$desired" ]]; then
-            echo "Unexpected production database phase transition."
-            exit 1
-          fi
-      - name: Verify the final backup and prepare legacy retirement
-        if: env.RETIRE_LEGACY == 'true'
-        run: bash scripts/prepare-legacy-retirement.sh
       - run: terraform -chdir=tf plan -input=false -lock-timeout=5m -out=release.tfplan
-      - name: Verify deployment plan safety
-        run: |
-          if [[ "${RETIRE_LEGACY:-false}" == true ]]; then
-            terraform -chdir=tf show -json release.tfplan |
-              jq -e --argjson preparing false -f scripts/check-legacy-retirement-plan.jq
-          else
-            terraform -chdir=tf show -json release.tfplan | jq -e '
-              ([.resource_changes[]? | select(.change.actions | index("delete"))] | length == 0)
-              and ([.output_changes.database_phase, .output_changes.maintenance_mode, .output_changes.dynamodb_restore_table_name]
-                | all(.before == null or .before == .after))
-            '
-          fi
       - run: terraform -chdir=tf apply -input=false -lock-timeout=5m release.tfplan
-      - name: Verify legacy retirement
-        if: env.RETIRE_LEGACY == 'true'
-        run: bash scripts/verify-legacy-retirement.sh
       - name: Verify API before publishing
         run: |
           curl --fail --silent --show-error --retry 5 --retry-all-errors \

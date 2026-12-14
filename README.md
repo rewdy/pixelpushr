@@ -50,6 +50,6 @@ bun run test:browser
 
 ## Operations and AWS deployment
 
-See [docs/operations.md](docs/operations.md) for the browser-window MVP walkthrough, playback and media behavior, and the GitHub Actions and manual deployment steps. Production settings for `pixelpushr.app` are committed in [tf/main.tf](tf/main.tf) and passed to the reusable `tf/modules/platform/` module. The module configures DynamoDB or legacy PostgreSQL by deployment phase, with the existing S3, Cognito, and CloudFront resources shared across phases.
+See [docs/operations.md](docs/operations.md) for the browser-window MVP walkthrough, playback and media behavior, and the GitHub Actions and manual deployment steps. Production settings for `pixelpushr.app` are committed in [tf/main.tf](tf/main.tf) and passed to the reusable `tf/modules/platform/` module. The module defines the production DynamoDB, Lambda, S3, Cognito, and CloudFront resources. Review production infrastructure changes as Terraform diffs and deploy them through the regular GitHub Actions workflow.
 
 For contributors: [architecture and product decisions](docs/architecture.md), [approved UI direction](docs/design-system.md), and [TypeScript conventions](docs/conventions.md). The latest archived [UI navigation and previews change](openspec/changes/archive/2026-09-29-refine-ui-navigation-and-previews/tasks.md) records the completed refinement; the active [platform change](openspec/changes/build-digital-signage-platform/tasks.md) still tracks live AWS verification.
