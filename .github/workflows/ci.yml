@@ -29,9 +29,7 @@ jobs:
       - run: bun run test:unit
       - name: Package and validate Terraform
         run: |
-          mkdir -p artifacts
-          cp apps/api/package.json apps/api/dist/package.json
-          (cd apps/api/dist && zip -q ../../../artifacts/dynamodb-lambda.zip dynamoLambda.js dynamoCleanupLambda.js package.json)
+          bash scripts/package-lambda.sh
           terraform -chdir=tf fmt -check -recursive
           terraform -chdir=tf init -backend=false -input=false -lockfile=readonly
           terraform -chdir=tf validate
